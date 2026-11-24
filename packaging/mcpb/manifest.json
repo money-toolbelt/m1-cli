@@ -16,7 +16,7 @@
   "homepage": "https://github.com/piekstra/m1-cli",
   "documentation": "https://github.com/piekstra/m1-cli#use-with-claude",
   "support": "https://github.com/piekstra/m1-cli/issues",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "keywords": ["m1", "m1 finance", "brokerage", "investing", "finance", "read-only"],
   "server": {
     "type": "binary",
