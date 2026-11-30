@@ -29,7 +29,7 @@ Conforms to the `piekstra-cli/1` spec and the `documents/v1` domain profile
 ## Install
 
 ```sh
-cargo install --git https://github.com/piekstra/m1-cli --locked
+cargo install --git https://github.com/money-toolbelt/m1-cli --locked
 ```
 
 Or from a release tarball; `m1f self-update` keeps it current.
@@ -255,7 +255,7 @@ $ claude mcp add m1 -- m1f mcp
 ```
 
 **Claude Desktop.** Download `m1f-<version>.mcpb` from the
-[latest release](https://github.com/piekstra/m1-cli/releases/latest) and
+[latest release](https://github.com/money-toolbelt/m1-cli/releases/latest) and
 open it. It asks for nothing: the bundled `m1f` reads the session your
 installed `m1f` stored. On macOS the bundled binary is a different program
 to the keychain, so its first call raises a keychain prompt for the

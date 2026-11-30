@@ -28,7 +28,7 @@ use pk_cli_secrets::CredentialStore;
 use pk_cli_selfupdate::{SelfUpdateArgs, Updater};
 
 pub const BIN: &str = "m1f";
-pub const REPO: &str = "piekstra/m1-cli";
+pub const REPO: &str = "money-toolbelt/m1-cli";
 
 /// Read M1 investment accounts, holdings, activity, and tax documents.
 ///
