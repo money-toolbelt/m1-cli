@@ -119,6 +119,16 @@ impl Store {
         Ok(found)
     }
 
+    /// The keychain items of the session from before profiles, removed with `auth
+    /// reset`. How many there were. Deleting an item reads none.
+    pub fn delete_items(&self) -> Result<usize, CliError> {
+        let mut removed = 0;
+        for account in ENTRIES {
+            removed += usize::from(self.items.delete(account)?);
+        }
+        Ok(removed)
+    }
+
     /// Whether the keychain `profile`'s session is in can be reached, asked before a
     /// removal starts. Raises no dialog.
     pub fn reachable(&self, profile: &StoredProfile) -> Result<(), CliError> {

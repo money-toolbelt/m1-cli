@@ -116,8 +116,11 @@ render partial data as if it were complete.
   finds nothing without one. `grep -rn 'named_profile\|forget_profile\|profile_exists' src`
   must show the plain functions only in the first half. The logout's steps go through
   the `run_logout` seam. Every step of a logout is attempted even after one fails, the
-  profile last, so a keychain or config failure does not leave it behind. It needs a
-  config it can parse, since `--profile` is looked up there. The error is built from the inner messages, says
+  profile last, so a keychain or config failure does not leave it behind. `main::logout`
+  runs on a config that does not read: `--profile` is still required
+  (`logout_target`), the profile is found in the `profiles` section where it reads
+  (`profiles_leniently`), and a name the config does not know clears nothing, with a
+  note. The error is built from the inner messages, says
   what is cleared and what remains, and keeps the first failure's exit code
   (`LogoutSteps::report`).
 - **Tests never launch Chrome.** The browser capture is tested offline: the

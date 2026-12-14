@@ -116,6 +116,14 @@ impl Home {
         );
     }
 
+    /// Fix the config the test broke, then sign `profile` in again.
+    fn store_raw_after_fix(&self, profile: &str) {
+        let mut cfg = self.config();
+        cfg.as_object_mut().unwrap().remove("auto_login");
+        self.write_config(cfg);
+        self.store(profile, &session(profile));
+    }
+
     fn signed_in(&self, profile: &str) -> bool {
         let status = self.json(&["auth", "status", "--profile", profile]);
         status["credential_in_keychain"] == json!(true)
@@ -505,4 +513,104 @@ fn the_readmes_rollback_blocks_work_from_every_state() {
             "{after_07}"
         );
     }
+}
+
+/// `auth logout` runs on a config it cannot parse: it finds the profile in the
+/// `profiles` section where that still reads, and clears its session. A step that
+/// needs the whole file (`--forget`'s settings) fails, and says so, after the rest ran.
+/// Without `--profile` it is still exit 2.
+#[test]
+fn a_logout_runs_on_a_config_that_does_not_read() {
+    let home = Home::new();
+    home.ok(&["profiles", "add", "work"]);
+    home.store("work", &session("work"));
+    assert_eq!(home.vault_entries(), 1);
+    let mut broken = home.config();
+    broken["auto_login"] = json!("maybe");
+    home.write_config(broken);
+    assert_eq!(
+        home.run(&["auth", "status", "--profile", "work"])
+            .status
+            .code(),
+        Some(1)
+    );
+
+    let (code, e) = home.fails(&["auth", "logout"]);
+    assert_eq!(code, 2, "{e}");
+    assert_eq!(e["error"]["reason"], "profile_required", "{e}");
+
+    let out = home.run(&["auth", "logout", "--profile", "work"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("warning"));
+    assert_eq!(home.vault_entries(), 0, "the session went");
+
+    home.store_raw_after_fix("work");
+    let mut broken = home.config();
+    broken["auto_login"] = json!("maybe");
+    home.write_config(broken);
+    let out = home.run(&["auth", "logout", "--forget", "--profile", "work"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "--forget's settings need the file"
+    );
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("the stored session"), "{said}");
+    assert_eq!(home.vault_entries(), 0, "the session went all the same");
+
+    // A file that is no JSON at all names nothing: exit 1, nothing found.
+    std::fs::write(home.dir().join("config.json"), "not json").unwrap();
+    let out = home.run(&["auth", "logout", "--profile", "work"]);
+    assert_eq!(out.status.code(), Some(1));
+}
+
+/// A name the config does not know is logged out with a note and nothing cleared.
+#[test]
+fn a_logout_of_an_unknown_name_clears_nothing_and_says_so() {
+    let home = Home::new();
+    home.ok(&["profiles", "add", "home"]);
+    home.store("home", &session("home"));
+    let out = home.run(&["auth", "logout", "--profile", "typo"]);
+    assert!(out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("not a configured profile") && said.contains("home"),
+        "{said}"
+    );
+    assert!(home.signed_in("home"));
+}
+
+/// `auth reset` removes the vault and the keychain items from before profiles, after
+/// asking: without a terminal or `--force` it is exit 6 with nothing removed.
+#[test]
+fn auth_reset_takes_the_items_from_before_profiles_after_asking() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.item("x").parent().unwrap()).unwrap();
+    std::fs::write(home.item("tokens"), session("old").to_string()).unwrap();
+    home.ok(&["profiles", "adopt", "home"]);
+    home.ok(&["profiles", "add", "work"]);
+    home.store("work", &session("work"));
+
+    let (code, _) = home.fails(&["auth", "reset"]);
+    assert_eq!(code, 6);
+    assert!(home.item("tokens").exists() && home.vault_entries() == 1);
+
+    let done = home.json(&["auth", "reset", "--force"]);
+    assert_eq!(done["schema"], "auth-reset/v1", "{done}");
+    assert_eq!(done["items_removed"], 1, "{done}");
+    assert!(!home.item("tokens").exists());
+    assert_eq!(home.vault_entries(), 0);
+    assert!(!home.signed_in("home") && !home.signed_in("work"));
+    // The profiles stay listed, signed out.
+    assert_eq!(
+        home.json(&["profiles", "list"])["profiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }

@@ -163,8 +163,8 @@ clears its username and default account (for the adopted profile, the top-level 
 from before profiles) and removes the vault's key once no entry is left in it. It
 deletes by name and reads no key, so a key that is lost or not given does not keep a
 session on the machine. It never removes the config file, which holds the other
-profiles; `profiles remove` takes the profile off. It needs a config it can parse, to
-find the profile. There is no way to remove the browser profile alone. Every step is
+profiles; `profiles remove` takes the profile off. On a config that does not read
+it still clears what it can find through the file's `profiles` section. There is no way to remove the browser profile alone. Every step is
 attempted even after one fails, so a keychain or config failure does not leave the
 browser profile behind.
 If one fails, the error says what is cleared and what remains, and how to finish,
@@ -176,6 +176,11 @@ A release before 0.6.0 does not know the kept profile, and its `auth logout` lea
 it behind. Run `m1f auth logout` before downgrading, or delete
 `~/Library/Application Support/piekstra.m1f/browser-profile` (on Linux, under
 `$XDG_DATA_HOME` or `~/.local/share`) by hand afterwards.
+
+`m1f auth reset` removes every profile's stored session at once: the vault's entries
+and its key, and the keychain items `tokens` and `pending-challenge` of the session
+from before profiles. It asks first (`--force`; exit 6 when it cannot ask), and leaves
+`mcp-http-token`.
 
 That removes this machine's copies of the credentials; it does not invalidate
 the session server-side. To do that, change your M1 password and sign out other

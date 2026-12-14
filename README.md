@@ -184,7 +184,18 @@ watches. It reads `tokens` and `pending-challenge` for the adopted profile and
 with exit 3 (`key_not_read`); `M1F_KEYCHAIN_WAIT` sets another number of seconds,
 `0` for none. Do not run the command again at once: each run raises another dialog.
 If the vault's key is lost, `m1f auth reset` removes every entry of the vault and its
-key, after asking; the adopted profile's session is not in the vault and stays.
+key, and the keychain items of the session from before profiles (`tokens`,
+`pending-challenge`), which the adopted profile and 0.7.0 read: every profile then signs
+in again. It asks first; `--force` skips the question, and without a terminal or
+`--force` it is exit 6 with nothing removed. `auth-reset/v1` counts the items as
+`items_removed`.
+
+`m1f auth logout --profile <NAME>` clears one profile's session and browser profile.
+On a config that does not read it still runs, with `--profile` required: it finds the
+profile in the file's `profiles` section where that reads, clears its session and
+browser profile, and fails only the step that needs the whole file (`--forget`'s
+settings), after the rest. For a name the config does not know it clears nothing and
+says so.
 
 ### Upgrading from a release before 0.8.0
 

@@ -447,6 +447,7 @@ fn a_broken_config_stops_only_the_commands_that_read_it() {
         &["auth", "status", "--profile", "home"][..],
         &["auth", "logout", "--profile", "home"],
     ] {
+        // A logout runs on a config it cannot parse, but finds nothing in this one.
         m1f_in(home.path())
             .arg("--config")
             .arg(&config)

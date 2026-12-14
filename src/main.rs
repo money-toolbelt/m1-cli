@@ -223,8 +223,10 @@ enum AuthCmd {
     /// --forget also removes the profile's username and default account. The
     /// profile stays listed (`m1f profiles remove` takes it off), and the `mcp
     /// --http` connector token, which every profile's server shares, stays. Every
-    /// step is attempted even after one fails; then this says what is cleared and
-    /// what remains, and exits with the first failure's code. While Chrome is using
+    /// step is attempted even after one fails, also on a config that does not read
+    /// (the profile is then found in its `profiles` section where it can be) or for
+    /// a name it does not know (nothing to clear, and it says so); --profile is still
+    /// required. Then this says what is cleared and what remains, and exits with the first failure's code. While Chrome is using
     /// the kept profile that is exit 1, with the rest already cleared and only the
     /// profile left.
     Logout(LogoutArgs),
@@ -234,9 +236,14 @@ enum AuthCmd {
     /// keychain did (auth-key/v1). Run it at the screen after an update and answer each
     /// dialog with Always Allow, so that none is left for a run nobody watches.
     Key(KeyArgs),
-    /// Remove every entry of the vault and its key, of every profile (auth-reset/v1):
-    /// for a key that is lost. The session of the profile that adopted the one from
-    /// before profiles is not in the vault, and stays.
+    /// Remove every entry of the vault and its key, of every profile, and the keychain
+    /// items of the session from before profiles (auth-reset/v1): for a key that is
+    /// lost.
+    ///
+    /// The items (`tokens`, `pending-challenge`) are the session the adopted profile
+    /// and m1f 0.7 read; that profile signs in again after. Asks first: --force skips
+    /// the question, and without a terminal or --force it is exit 6 with nothing
+    /// removed.
     Reset(ResetArgs),
 }
 
@@ -356,6 +363,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         ),
         Command::Config(cmd) => config_cmd(cli, cmd, &config),
         Command::Auth(AuthCmd::Reset(args)) => reset(common, args, &config),
+        Command::Auth(AuthCmd::Logout(args)) => logout(cli, &config, args),
         Command::Auth(cmd) => read(&|ctx| auth_cmd(ctx, cmd)),
         Command::Accounts(AccountsCmd::List(range)) => {
             read(&|ctx| commands::accounts::list(ctx, range))
@@ -471,7 +479,7 @@ fn auth_cmd(ctx: &commands::Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
     match cmd {
         AuthCmd::Login(args) => commands::auth::login(ctx, args),
         AuthCmd::Status => commands::auth::status(ctx),
-        AuthCmd::Logout(args) => commands::auth::logout(ctx, args),
+        AuthCmd::Logout(_) => unreachable!("served before the config is required"),
         AuthCmd::SetCredential(args) => commands::auth::set_credential(ctx, args),
         AuthCmd::Key(args) => {
             let keys = ctx.store.check_keys(&ctx.profile, args)?;
@@ -485,13 +493,137 @@ fn auth_cmd(ctx: &commands::Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
     }
 }
 
+/// `auth logout`: the one account command that runs on a config it cannot parse, or
+/// for a name the config does not know, so what a sign-in left can always be cleared.
+/// `--profile` is still required (exit 2 without it).
+fn logout(cli: &Cli, config: &ConfigStore, args: &LogoutArgs) -> Result<(), CliError> {
+    refuse_account_variable(std::env::var_os(ACCOUNT_VAR))?;
+    let loaded: Result<Config, CliError> = config.load();
+    let name = logout_target(&loaded, cli.profile.profile.as_deref())?;
+    let (cfg, note) = match loaded {
+        Ok(cfg) => (cfg, None),
+        Err(broken) => {
+            // The profiles section alone, when that still reads: it says where the
+            // session and the browser profile are.
+            let profiles = profiles_leniently(config).unwrap_or_default();
+            let note = format!(
+                "warning: {}; the logout found this profile in its `profiles` section where it \
+                 could, and a step that needs the whole file fails until it is fixed",
+                broken.message()
+            );
+            let cfg = Config {
+                profiles,
+                ..Config::default()
+            };
+            (cfg, Some(note))
+        }
+    };
+    if !cli.common.quiet {
+        if let Some(note) = &note {
+            eprintln!("{note}");
+        }
+    }
+    let found = cfg.profiles.stored(&name);
+    if let (Err(_), Some(_)) = (&found, &note) {
+        let path = config.path()?;
+        return Err(CliError::Other(format!(
+            "{} does not read, and its `profiles` section does not name `{name}`, so nothing \
+             was found to clear",
+            path.display()
+        ))
+        .with_remedy(format!(
+            "fix or move {}, then run `{BIN} auth logout --profile {name}` again",
+            path.display()
+        )));
+    }
+    let Ok(profile) = found else {
+        if !cli.common.quiet {
+            eprintln!(
+                "note: `{name}` is not a configured profile{}, so nothing is kept for it that \
+                 m1f can find by its name; `m1f profiles leftovers` lists what earlier profiles \
+                 left",
+                match cfg.profiles.is_empty() {
+                    true => String::new(),
+                    false => format!(
+                        " (profiles: {})",
+                        cfg.profiles
+                            .names()
+                            .map(|n| n.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                }
+            );
+        }
+        return Ok(());
+    };
+    let store = Store::open()?;
+    commands::auth::logout(
+        &commands::Ctx {
+            common: &cli.common,
+            cfg: &cfg,
+            config,
+            store: &store,
+            profile,
+            account_override: None,
+        },
+        args,
+    )
+    .map_err(|e| named(e, &name))
+}
+
+/// The profile `auth logout` acts on: `--profile`, which it needs even when the config
+/// does not read, and which may name a profile the config does not know.
+fn logout_target(
+    loaded: &Result<Config, CliError>,
+    flag: Option<&str>,
+) -> Result<ProfileName, CliError> {
+    match (flag.filter(|f| !f.is_empty()), loaded) {
+        (None, Ok(cfg)) => cli_require(None, cfg),
+        (None, Err(_)) => Err(CliError::Usage(format!(
+            "`{BIN} auth logout` acts on one profile and needs `--profile <NAME>`; there is \
+             no default profile (the config file does not read, so the profiles cannot be listed)"
+        ))
+        .because(pk_cli_core::Reason::ProfileRequired)),
+        (Some(given), _) => ProfileName::parse(given),
+    }
+}
+
+/// `require`'s error for no `--profile`, which lists the profiles.
+fn cli_require(given: Option<&str>, cfg: &Config) -> Result<ProfileName, CliError> {
+    pk_cli_config::profile::require(given, &cfg.profiles, BIN)
+}
+
+/// The config's `profiles` section alone, for a file whose other settings do not read.
+fn profiles_leniently(config: &ConfigStore) -> Result<pk_cli_config::profile::Profiles, CliError> {
+    let path = config.path()?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| CliError::Other(format!("reading {}: {e}", path.display())))?;
+    let raw: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| CliError::Other(format!("parsing {}: {e}", path.display())))?;
+    let section = raw
+        .get("profiles")
+        .cloned()
+        .unwrap_or(serde_json::json!({}));
+    serde_json::from_value(section)
+        .map_err(|e| CliError::Other(format!("parsing {}: {e}", path.display())))
+}
+
 /// `auth reset`: for a vault whose key is lost, so no profile is asked for.
 fn reset(common: &CommonArgs, args: &ResetArgs, config: &ConfigStore) -> Result<(), CliError> {
     let store = Store::open()?;
     let profiles = || Ok(config.load::<Config>()?.profiles);
+    let items = || store.delete_items();
     Reset::new(BIN, "M1", &store.vault, &store.lock)
         .profiles(&profiles)
         .count_as("sessions_removed")
+        .also_as(
+            "items_removed",
+            "the keychain items of the session from before profiles (`tokens`, \
+             `pending-challenge`), which the profile that adopted it and m1f 0.7 read: sign \
+             that profile in again with `m1f auth login --browser --overwrite --profile <NAME>`",
+            &items,
+        )
         .run(args, common)
 }
 

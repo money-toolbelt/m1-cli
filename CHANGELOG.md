@@ -27,7 +27,10 @@
   `mcp --http` connector token, which every profile's server shares. It clears the
   profile's username and default account, and the vault's key once no entry is left.
   `m1f mcp --new-token --overwrite` replaces the connector token.
-- `auth logout` needs a config it can parse, to find the profile.
+- `auth logout` still needs `--profile`. On a config that does not read it finds the
+  profile in the `profiles` section where it can and clears what it finds; only
+  `--forget`'s settings step fails. For a name the config does not know it clears
+  nothing and says so.
 - `M1F_KEYCHAIN_SERVICE` and `M1F_BASE_URL` are gone. The tests' keychain in files
   (`M1F_TEST_KEYS`) and their host (`M1F_TEST_PORTAL`) are only in a build with the
   cargo feature `test-keys`; `make smoke` and the release job stop if a shipped binary
@@ -40,8 +43,9 @@
   keychain item, `vault-key`, and its browser profile is its own.
 - `auth key` reads every keychain item the profile's commands can need, so each dialog
   of a new build is answered at once. `auth reset` removes every entry of the vault and
-  its key, for a key that is lost; the adopted profile's session is not in the vault
-  and stays.
+  its key, for a key that is lost, and the keychain items `tokens` and
+  `pending-challenge` of the session from before profiles (`items_removed`), so every
+  profile signs in again. It asks first (`--force`; exit 6 when it cannot ask).
 - A keychain read without a terminal ends after 60 seconds with exit 3 (`key_not_read`)
   where it waited for ever. Do not run the command again at once, since each run raises
   another dialog. `M1F_KEYCHAIN_WAIT` sets another wait in seconds, `0` for none.
