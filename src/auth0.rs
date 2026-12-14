@@ -76,15 +76,15 @@ pub const AUDIENCE: &str = "https://lens.m1finance.com";
 pub const CACHE_KEY_PREFIX: &str = "@@auth0spajs@@::";
 
 /// The login that works: the session captured from a browser sign-in.
-pub const LOGIN: &str = "m1f auth login --browser";
+pub const LOGIN: &str = "m1f auth login --browser --profile <NAME>";
 
 /// The same login when a session is already stored, which `auth login`
 /// replaces only with `--overwrite`.
-pub const RELOGIN: &str = "m1f auth login --browser --overwrite";
+pub const RELOGIN: &str = "m1f auth login --browser --overwrite --profile <NAME>";
 
 /// The fallback without Chrome: the session copied out of DevTools and piped
 /// in (steps in `m1f auth login --help`).
-pub const STDIN_LOGIN: &str = "m1f auth login --browser-session --stdin";
+pub const STDIN_LOGIN: &str = "m1f auth login --browser-session --stdin --profile <NAME>";
 
 /// The host M1's web app keeps the session on, and the only host
 /// `auth login --browser` reads from. Its sign-in page is on Auth0's host
@@ -149,8 +149,8 @@ impl Refusal {
 /// The paste route's advice for a value that is not the session.
 const COPY_WITH_SNIPPET: &str = "copy it with the DevTools snippet in `m1f auth login --help` \
                                  and pipe it in with `pbpaste | m1f auth login \
-                                 --browser-session --stdin` (a terminal paste can cut a long \
-                                 value short)";
+                                 --browser-session --stdin --profile <NAME>` (a terminal paste \
+                                 can cut a long value short)";
 
 /// The paste route's advice for a session that is not M1's API's.
 const COPY_M1_ENTRY: &str = "copy the localStorage entry whose key contains \
@@ -442,7 +442,8 @@ pub fn refresh(
 }
 
 /// The fix every refusal of a stored session points at.
-pub const RECAPTURE: &str = "sign in again: `m1f auth login --browser --overwrite` (without \
+pub const RECAPTURE: &str =
+    "sign in again: `m1f auth login --browser --overwrite --profile <NAME>` (without \
                              Chrome, the DevTools steps in `m1f auth login --help`)";
 
 /// Classify the token endpoint's answer. Pure, so every branch is tested
@@ -862,7 +863,8 @@ pub(crate) mod tests {
     #[test]
     fn the_recapture_hint_is_the_relogin() {
         assert!(RECAPTURE.contains(&format!("`{RELOGIN}`")), "{RECAPTURE}");
-        assert!(RELOGIN.starts_with(LOGIN));
+        assert!(RELOGIN.starts_with("m1f auth login --browser"));
+        assert!(LOGIN.ends_with("--profile <NAME>") && RELOGIN.ends_with("--profile <NAME>"));
     }
 
     #[test]

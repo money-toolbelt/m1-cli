@@ -65,7 +65,7 @@ const TRANSFER_COLUMNS: [&str; 9] = [
 
 pub fn show(ctx: &Ctx) -> Result<(), CliError> {
     let rows = collect(
-        ctx.selected_account(),
+        ctx.selected_account()?,
         || accounts::scope(ctx, None),
         |account| fetch_node(ctx, account),
     )?;

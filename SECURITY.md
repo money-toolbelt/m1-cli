@@ -15,14 +15,15 @@ copy of the `--http` bearer token you give your own Cloudflare Worker:
 | Thing | Where it lives | Notes |
 | --- | --- | --- |
 | Password | **Never stored by default.** | Only read at `auth login` time, from a prompt/stdin/env, and sent straight to the login mutation. The browser-session login never sees it: the owner types it into M1's own page. |
-| Access token | OS keychain, service `piekstra.m1f` | Short-lived bearer token. Refreshed in place. A browser session's is an Auth0 access token for M1's API. |
-| Refresh token | OS keychain, service `piekstra.m1f` | Long-lived. Treat as equivalent to your password. A browser session's is sent only to M1's Auth0 token endpoint (`https://account.m1.com/oauth/token`). |
+| Access token | The profile that adopted the session from before profiles: OS keychain, service `piekstra.m1f`, item `tokens`, as before. Any other profile: the vault entry `<storage name>/tokens` in `~/.config/m1f/vault/`, encrypted (XChaCha20-Poly1305) under the vault's key, OS keychain item `vault-key` in `piekstra.m1f` | Short-lived bearer token. Refreshed in place. A browser session's is an Auth0 access token for M1's API. |
+| Refresh token | With the access token, in the same item or entry | Long-lived. Treat as equivalent to your password. A browser session's is sent only to M1's Auth0 token endpoint (`https://account.m1.com/oauth/token`). |
 | Browser-session capture | **Not stored.** | `auth login --browser` reads auth0-spa-js's cache entry out of the sign-in window; `auth login --browser-session` reads it from stdin/env. Either way only the access token, refresh token, expiry and client id are kept; the id token and the profile claims in it are dropped. A token whose audience is not M1's API, or whose issuer is not `account.m1.com`, is refused before anything is sent anywhere — so a captured or pasted token cannot direct the refresh token to another host. |
-| Sign-in window profile | **Kept on disk**, `0700`, until `auth logout` removes it | See [The kept browser profile](#the-kept-browser-profile). `--fresh-profile` uses a scratch `0700` directory in the temp dir instead, created exclusively under an unpredictable name and deleted when the window closes, Ctrl-C included. Chrome's DevTools port (loopback only, a port Chrome picks) has no authentication: while the window is open, any local process that reaches it could read that window's session. The window is open only while you sign in; the dashboard tab is closed the moment the session is read, then Chrome is stopped. The session is read only from pages on exactly `dashboard.m1.com` (docs/api.md, "The browser capture"). |
-| MFA breadcrumb | OS keychain, service `piekstra.m1f` | Only a marker that a code was requested — it holds **no credential**, because M1 has no resumable session. Deleted on the next successful login. |
-| `--http` bearer token | OS keychain, service `piekstra.m1f`, item `mcp-http-token`, or `M1F_MCP_TOKEN`; **a copy in your Cloudflare Worker**, as its `HOME_M1_TOKEN` secret | Only if you use `m1f mcp --http`. It admits a caller to the read-only tools on 127.0.0.1; it signs in to nothing at M1. |
-| Refresh lock | `~/.config/m1f/token-refresh.lock` | An empty file. `m1f` processes hold it while renewing the session, so two never present one refresh token. That holds once every copy sharing the keychain item is 0.5.2 or later, including a server not yet restarted and an installed Claude Desktop extension, which bundles its own binary. No secrets. |
-| Non-secret settings | `~/.config/m1f/config.json` | Username, default account id. No secrets. |
+| Sign-in window profile | **Kept on disk**, `0700`, one per profile, until `auth logout` or `profiles remove` removes it: `piekstra.m1f/browser-profile` for the adopted profile, `piekstra.m1f/browser-profile-<storage name>` for any other | See [The kept browser profile](#the-kept-browser-profile). `--fresh-profile` uses a scratch `0700` directory in the temp dir instead, created exclusively under an unpredictable name and deleted when the window closes, Ctrl-C included. Chrome's DevTools port (loopback only, a port Chrome picks) has no authentication: while the window is open, any local process that reaches it could read that window's session. The window is open only while you sign in; the dashboard tab is closed the moment the session is read, then Chrome is stopped. The session is read only from pages on exactly `dashboard.m1.com` (docs/api.md, "The browser capture"). |
+| MFA breadcrumb | Beside the session: item `pending-challenge`, or the vault entry `<storage name>/pending-challenge` | Only a marker that a code was requested — it holds **no credential**, because M1 has no resumable session. Deleted on the next successful login. |
+| `--http` bearer token | OS keychain, service `piekstra.m1f`, item `mcp-http-token`, or `M1F_MCP_TOKEN`; **a copy in your Cloudflare Worker**, as its `HOME_M1_TOKEN` secret | Only if you use `m1f mcp --http`. It admits a caller to the read-only tools on 127.0.0.1, of the profile the server was started with; it signs in to nothing at M1. One token for every profile's server: no profile's `auth logout` removes it. |
+| Refresh lock | `~/.config/m1f/token-refresh.lock` | An empty file. `m1f` processes hold it while renewing a session or storing one, so two never present one refresh token, and a session for a profile removed meanwhile is not stored. That holds once every copy sharing the keychain item is 0.5.2 or later, including a server not yet restarted and an installed Claude Desktop extension, which bundles its own binary. No secrets. |
+| Non-secret settings | `~/.config/m1f/config.json`, `0600` | The profiles, by name and storage name; each one's username (an M1 login's email) and default account id; at the top level the username and account id from before profiles, which only the adopted profile reads; `base_url` and `auto_login`. No secrets. `config.json.lock` beside it, empty, serialises writes. |
+| Copies of the config | `~/.config/m1f/config.json.before-storage-names`, `0600`, written once by the first `profiles add`, `adopt` or `rename`; `~/.config/m1f/config.json.profiles`, `0600`, the `profiles` section, written before the config in the same locked step by every write that can change the profiles (a temporary file renamed over it), and deleted with the last profile | No secrets: the profiles and each one's username (an email) and account id, as `config.json` has them. `profiles remove` of the adopted profile deletes `config.json.before-storage-names`. A release before 0.8.0 drops `profiles` when it writes `config.json`; 0.8.0 puts them back from `config.json.profiles`, keeping what that release wrote. |
 
 On Windows, whose Credential Manager holds 2,560 bytes per credential, a longer value is stored across several credentials with the suffix `.pk-split-` and read back whole. After a downgrade, run `m1f auth logout --forget` again from a current build: an older build's logout leaves the parts.
 
@@ -44,8 +45,13 @@ These are enforced by code and tests, not just convention:
   account-number-shaped digit runs and id-blob-shaped tokens in the message,
   because on this reverse-engineered API an error can echo request context.
   Enforced by `client::redact_errors_drops_unknown_fields_and_scrubs_the_message`.
-- **`m1f` never writes a secret to a file.** The keychain is its only
-  persistence. The one exception is Chrome's own: the profile a `--browser`
+- **`m1f` never writes a secret in plaintext.** A session is in the OS keychain
+  (service `piekstra.m1f`: the items `tokens` and `pending-challenge` of the profile
+  adopted from 0.7.0), or encrypted in the vault, `~/.config/m1f/vault/`: one file per
+  entry, XChaCha20-Poly1305 under a 256-bit key that is itself a keychain item
+  (`vault-key`). The vault directory is `0700` and each file in it `0600`; the config
+  directory's files (`config.json`, its copies, the locks) are `0600` and hold no
+  secret. The one exception is Chrome's own: the profile a `--browser`
   sign-in keeps (below) holds what Chrome keeps for the pages opened in it, until
   `auth logout` removes it. `--fresh-profile` avoids it.
 - **No raw captures are committed.** Fixtures under `tests/fixtures/` are
@@ -98,11 +104,12 @@ reach Claude, which shows them in your conversation. Who holds what, and what
 a leaked token can do, is in the connector's
 [threat model](https://github.com/piekstra/cli-common/blob/main/connector/README.md#threat-model).
 
-`M1F_KEYCHAIN_SERVICE` renames the keychain service read, for tests and
-for checking the error paths against an empty service. It carries no
-secret. It moves neither the kept browser profile nor the config, so while it names
-another service `auth logout` leaves both in place and says so, a sign-in writes no
-config, and `--browser` signs in through a scratch profile.
+No variable chooses an account or a login. While `M1F_ACCOUNT` is set an account command exits 2 rather than ignore it; the tests'
+keychain in files (`M1F_TEST_KEYS`) and their M1 host (`M1F_TEST_PORTAL`) exist only
+in a build with the cargo feature `test-keys`, which no release has: `make smoke`
+and the release job search each shipped binary for both names and stop if either is
+there. Under `M1F_TEST_KEYS` no browser profile of the owner's is read, made or
+removed.
 
 ## The kept browser profile
 
@@ -155,12 +162,16 @@ status` says whether a profile is kept, not whether anything is signed in there.
 
 ## Revoking access
 
-`m1f auth logout` clears the stored tokens and removes the kept browser profile,
-and only that directory, as its last step; `--forget` also clears the config
-identity and the `mcp --http` connector token (`mcp-http-token`), though a running
-server keeps the token it started with. There is no way to remove the profile alone. Every step is attempted even
-after one fails, and a config that cannot be parsed stops none of them, so a keychain
-or config failure does not leave the profile behind.
+`m1f auth logout --profile <NAME>` clears that profile's stored tokens and removes
+its kept browser profile, and only that directory, as its last step; `--forget` also
+clears its username and default account (for the adopted profile, the top-level ones
+from before profiles) and removes the vault's key once no entry is left in it. It
+deletes by name and reads no key, so a key that is lost or not given does not keep a
+session on the machine. It never removes the config file, which holds the other
+profiles; `profiles remove` takes the profile off. On a config that does not read
+it still clears what it can find through the file's `profiles` section. There is no way to remove the browser profile alone. Every step is
+attempted even after one fails, so a keychain or config failure does not leave the
+browser profile behind.
 If one fails, the error says what is cleared and what remains, and how to finish,
 with the first failure's exit code. The profile's removal refuses while a sign-in or
 a Chrome is using it, or when the path is a symlink or another user's; on its own
@@ -171,6 +182,11 @@ it behind. Run `m1f auth logout` before downgrading, or delete
 `~/Library/Application Support/piekstra.m1f/browser-profile` (on Linux, under
 `$XDG_DATA_HOME` or `~/.local/share`) by hand afterwards.
 
+`m1f auth reset` removes every profile's stored session at once: the vault's entries
+and its key, and the keychain items `tokens` and `pending-challenge` of the session
+from before profiles. It asks first (`--force`; exit 6 when it cannot ask), and leaves
+`mcp-http-token`.
+
 That removes this machine's copies of the credentials; it does not invalidate
 the session server-side. To do that, change your M1 password and sign out other
 devices from M1's own web app or mobile app.
@@ -180,9 +196,8 @@ held the lock past the wait, `auth logout` deletes the tokens and exits 5 saying
 so, because a renewal in flight can store them again. Run it again in a minute to
 settle it.
 
-`auth logout` does not touch `mcp-http-token` and does not stop `m1f mcp --http`.
-`auth logout --forget` removes the token from the keychain too, and says so, but a
-running server keeps the token it started with. Either way the server stays up, its
+`auth logout`, with or without `--forget`, does not touch `mcp-http-token`, which
+every profile's server shares, and does not stop `m1f mcp --http`. The server stays up, its
 callers get auth errors, and **a later login silently restores the token holder's
 access**. Revoke that access separately:
 

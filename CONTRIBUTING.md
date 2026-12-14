@@ -22,7 +22,11 @@ it doesn't, that's a bug in the Makefile, not something to work around.
 **Tests are offline, always.** No test may make a network call or read the
 keychain. M1's login flow can cost an MFA code and is rate-limited, so a test
 suite that authenticates is a test suite nobody can run. Contract-test against
-the JSON in `tests/fixtures/` instead.
+the JSON in `tests/fixtures/` instead. A black-box test that stores or reads a
+session runs a build with the cargo feature `test-keys` (`make test` passes it)
+and sets `M1F_TEST_KEYS`, `HOME` and `XDG_CONFIG_HOME` to a directory of its own:
+the keychain is then files there. Give such a test `required-features =
+["test-keys"]` in `Cargo.toml`.
 
 **Fixtures are synthetic and stay synthetic.** See
 [`tests/fixtures/README.md`](tests/fixtures/README.md). Never commit a raw

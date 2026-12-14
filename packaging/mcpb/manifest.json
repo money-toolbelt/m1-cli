@@ -2,9 +2,9 @@
   "manifest_version": "0.3",
   "name": "m1f",
   "display_name": "M1 (m1f)",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Read-only access to your own M1 net worth, positions, activity, tax documents, realized gains and queued trades, through the open-source m1f CLI.",
-  "long_description": "Ask Claude about your M1 accounts: net worth and what you hold, what happened over a period (trades, deposits, dividends), which statements and tax forms exist, a year's realized gains, and what is queued to trade. Five read-only tools, m1_portfolio, m1_activity, m1_documents, m1_realized_gains and m1_trading; nothing can trade, transfer or change your account. The extension asks for no password: M1 sign-in is through a browser, so first install the m1f CLI and run `m1f auth login --browser` in a terminal. That stores the session in your OS keychain, and the bundled m1f reads it from there and refreshes it in place. On macOS the first call asks for keychain access; choose Always Allow. Unofficial; not affiliated with M1 Holdings.",
+  "long_description": "Ask Claude about your M1 accounts: net worth and what you hold, what happened over a period (trades, deposits, dividends), which statements and tax forms exist, a year's realized gains, and what is queued to trade. Five read-only tools, m1_portfolio, m1_activity, m1_documents, m1_realized_gains and m1_trading; nothing can trade, transfer or change your account. The extension asks for no password, only the m1f profile (one M1 login) its tools act for: M1 sign-in is through a browser, so first install the m1f CLI, add the profile with `m1f profiles add <NAME>` (or, with a sign-in from before profiles, `m1f profiles adopt <NAME>`), and run `m1f auth login --browser --profile <NAME>` in a terminal. That stores the session in your OS keychain, and the bundled m1f reads it from there and refreshes it in place. On macOS the first call asks for keychain access; choose Always Allow. Unofficial; not affiliated with M1 Holdings.",
   "author": {
     "name": "piekstra",
     "url": "https://github.com/piekstra"
@@ -23,17 +23,25 @@
     "entry_point": "server/m1f",
     "mcp_config": {
       "command": "${__dirname}/server/m1f",
-      "args": ["mcp"],
+      "args": ["mcp", "--profile", "${user_config.profile}"],
       "platform_overrides": {
         "win32": {
           "command": "${__dirname}/server/m1f.exe",
-          "args": ["mcp"]
+          "args": ["mcp", "--profile", "${user_config.profile}"]
         },
         "linux": {
           "command": "${__dirname}/server/linux/m1f",
-          "args": ["mcp"]
+          "args": ["mcp", "--profile", "${user_config.profile}"]
         }
       }
+    }
+  },
+  "user_config": {
+    "profile": {
+      "type": "string",
+      "title": "m1f profile",
+      "description": "The m1f profile (one M1 login) the tools act for: a name from `m1f profiles list`.",
+      "required": true
     }
   },
   "tools": [

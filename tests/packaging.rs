@@ -48,8 +48,12 @@ fn the_manifest_lists_exactly_the_served_tools() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
+    // A home of its own: listing reads nothing, and no test reaches the owner's.
+    let home = tempfile::tempdir().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_m1f"))
         .args(["mcp", "--list-tools"])
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -62,20 +66,26 @@ fn the_manifest_lists_exactly_the_served_tools() {
     assert_eq!(listed, served);
 }
 
-/// A browser session cannot be typed into a settings form, so the extension
-/// asks for nothing and passes nothing: the binary reads the session
-/// `m1f auth login --browser` stored in the OS keychain.
+/// A browser session cannot be typed into a settings form, so the extension asks
+/// for the profile alone and passes no credential: the binary reads the session
+/// `m1f auth login --browser --profile <NAME>` stored in the OS keychain.
 #[test]
-fn every_platform_runs_mcp_with_no_credential_in_its_config() {
+fn every_platform_runs_mcp_for_the_configured_profile_with_no_credential() {
     let m = manifest();
-    assert!(m.get("user_config").is_none(), "no settings to fill in");
+    let settings = m["user_config"].as_object().expect("user_config");
+    assert_eq!(settings.keys().collect::<Vec<_>>(), ["profile"]);
+    assert_eq!(settings["profile"]["required"], true);
     let config = &m["server"]["mcp_config"];
     let mut configs = vec![config.clone()];
     for os in ["win32", "linux"] {
         configs.push(config["platform_overrides"][os].clone());
     }
     for c in &configs {
-        assert_eq!(c["args"], json!(["mcp"]), "{c}");
+        assert_eq!(
+            c["args"],
+            json!(["mcp", "--profile", "${user_config.profile}"]),
+            "{c}"
+        );
         assert!(
             c["command"]
                 .as_str()
@@ -86,5 +96,10 @@ fn every_platform_runs_mcp_with_no_credential_in_its_config() {
         assert!(c.get("env").is_none(), "{c}");
     }
     let text = m["long_description"].as_str().unwrap();
-    assert!(text.contains("m1f auth login --browser"), "{text}");
+    assert!(
+        text.contains("m1f auth login --browser --profile <NAME>"),
+        "{text}"
+    );
+    assert!(text.contains("m1f profiles add <NAME>"), "{text}");
+    assert!(text.contains("m1f profiles adopt <NAME>"), "{text}");
 }

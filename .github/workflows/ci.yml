@@ -28,27 +28,27 @@ jobs:
     # dogfooding and by the release build, not per-push.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: linux deps
         # dbus dev headers for the secret-service keyring backend.
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - name: fmt
         run: cargo fmt --all -- --check
+      # The make targets, so CI runs what `make verify` runs: clippy with and
+      # without the tests' keychain (`test-keys`), the tests with it, and the
+      # smoke run, which also checks that a plain build holds none of its names.
       - name: clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: make lint
       - name: test
-        run: cargo test --all --locked
-      - name: "smoke (offline: version/help/info need no network or creds)"
-        run: |
-          cargo build --release --locked
-          ./target/release/m1f --version
-          ./target/release/m1f --help > /dev/null
-          ./target/release/m1f info > /dev/null
-          ./target/release/m1f mcp --list-tools > /dev/null
+        run: make test
+      - name: "smoke (offline, in a home of its own; no network or creds)"
+        run: make smoke
 
   security:
     name: security
@@ -61,11 +61,12 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0 # gitleaks scans history, not just the tip
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: install audit tooling
         run: cargo install cargo-audit cargo-deny --locked
       - name: cargo audit

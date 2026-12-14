@@ -61,15 +61,15 @@ use std::sync::{Arc, Mutex};
 
 use pk_cli_auth::{AuthMethod, AuthStatus, LoginArgs, LogoutArgs, SetCredentialArgs};
 use pk_cli_browser::{BrowserArgs, BrowserError, Captured, Confirm, Launch, DEFAULT_TIMEOUT};
-use pk_cli_config::ConfigStore;
 use pk_cli_core::{output, CliError};
-use pk_cli_secrets::{CredentialStore, Secret};
+use pk_cli_secrets::Secret;
 use serde_json::{json, Value};
 
 use super::{emit, Ctx};
 use crate::client::{M1Client, PendingChallenge, TokenBundle, WindowReadError};
-use crate::config::Config;
-use crate::{auth0, graphql};
+use crate::config::{Config, Settings};
+use crate::store::{adopted, hermetic};
+use crate::{auth0, browser_profiles, graphql};
 
 /// `--browser` is the browser session, captured rather than piped in, so it
 /// takes no other source and none of the password login's flags; clap refuses
@@ -121,7 +121,7 @@ impl LoginCmdArgs {
     }
 }
 
-pub fn login(ctx: &Ctx, store: &ConfigStore, args: &LoginCmdArgs) -> Result<(), CliError> {
+pub fn login(ctx: &Ctx, args: &LoginCmdArgs) -> Result<(), CliError> {
     if args.is_browser_session() {
         return browser_session_login(ctx, args);
     }
@@ -144,7 +144,7 @@ pub fn login(ctx: &Ctx, store: &ConfigStore, args: &LoginCmdArgs) -> Result<(), 
     };
     let password = args.base.source.read(prompt)?;
 
-    remember_username(ctx.creds, store, &username)?;
+    remember_username(ctx, &username)?;
 
     let mut input = json!({ "username": username, "password": password.expose() });
     if let Some(code) = &args.code {
@@ -173,10 +173,10 @@ pub fn login(ctx: &Ctx, store: &ConfigStore, args: &LoginCmdArgs) -> Result<(), 
                 method: Some("emailCode".into()),
                 started_at: None,
             })?;
+            let next = ctx.named("m1f auth login --code <CODE> --profile <NAME>");
             if !ctx.common.quiet {
                 eprintln!(
-                    "M1 sent a verification code. Finish with:\n  \
-                     m1f auth login --code <CODE>\n\
+                    "M1 sent a verification code. Finish with:\n  {next}\n\
                      (it will ask for your password again — the whole login is replayed)"
                 );
             }
@@ -186,7 +186,7 @@ pub fn login(ctx: &Ctx, store: &ConfigStore, args: &LoginCmdArgs) -> Result<(), 
                 json!({
                     "pending": true,
                     "method": "emailCode",
-                    "next": "m1f auth login --code <CODE>",
+                    "next": next,
                     "detail": reason
                 }),
                 output::render,
@@ -205,7 +205,7 @@ pub fn login(ctx: &Ctx, store: &ConfigStore, args: &LoginCmdArgs) -> Result<(), 
     })?;
     ctx.store_login(&bundle)?;
     ctx.clear_pending()?;
-    let status = status_dto(ctx, Some(&bundle), Some(&username));
+    let status = status_dto(ctx, Some(&bundle), Some(username));
     emit_login_result(ctx, &status, unread_result(&status));
     Ok(())
 }
@@ -225,13 +225,13 @@ fn browser_session_login(ctx: &Ctx, args: &LoginCmdArgs) -> Result<(), CliError>
         return browser_sign_in(ctx, args);
     }
     if !args.base.source.stdin && args.base.source.from_env.is_none() {
-        return Err(CliError::Usage(format!(
+        return Err(CliError::Usage(ctx.named(&format!(
             "the browser session is captured with `{}`, or read from --stdin or --from-env \
              <VAR>, not typed: copy it with the DevTools snippet in `m1f auth login --help`, \
              then run `pbpaste | {}`",
             auth0::LOGIN,
             auth0::STDIN_LOGIN
-        )));
+        ))));
     }
     // Before the read: a session piped in once cannot be read again.
     ctx.lock_usable()?;
@@ -239,6 +239,8 @@ fn browser_session_login(ctx: &Ctx, args: &LoginCmdArgs) -> Result<(), CliError>
     let raw = args.base.source.read(None)?;
     let mut bundle = auth0::parse_captured(raw.expose())?;
     refuse_overwrite(ctx, args)?;
+    // Whether it could be stored, before M1 is asked anything about it.
+    ctx.before_signin()?;
     // Only a copied session is renewed here. One from the window was confirmed
     // unexpired a moment ago.
     if !args.base.no_verify && expiry_passed(&bundle) {
@@ -264,6 +266,16 @@ fn store_session(
     unverified: Option<&Undecided>,
 ) -> Result<(), CliError> {
     prove_then_store(args, bundle, |b| verify(ctx, b), |b| ctx.store_login(b))?;
+    stored_session(ctx, args, bundle, unverified)
+}
+
+/// What a stored session says, by either route.
+fn stored_session(
+    ctx: &Ctx,
+    args: &LoginCmdArgs,
+    bundle: &TokenBundle,
+    unverified: Option<&Undecided>,
+) -> Result<(), CliError> {
     ctx.clear_pending()?;
     let renewal = if bundle.refresh_token.is_some() {
         "it renews itself with its refresh token"
@@ -274,9 +286,9 @@ fn store_session(
     // profile; a copied session may still be held by the window it was
     // copied from.
     let close = if args.browser.browser {
-        if keeps_profile(scratch_profile(ctx.creds, args)) {
+        if keeps_profile(scratch_profile(args)) {
             " The browser profile, with M1's cookies in it, stays on disk for the next \
-             sign-in; `m1f auth logout` removes it."
+             sign-in; `m1f auth logout --profile <NAME>` removes it."
         } else {
             ""
         }
@@ -287,9 +299,9 @@ fn store_session(
     let stored =
         |how: &str| format!("M1 browser session {how} in the OS keychain; {renewal}.{close}");
     for note in stored_notes(ctx.common.quiet, args.base.no_verify, unverified, stored) {
-        eprintln!("{note}");
+        eprintln!("{}", ctx.named(&note));
     }
-    let status = status_dto(ctx, Some(bundle), ctx.cfg.username.as_deref());
+    let status = status_dto(ctx, Some(bundle), ctx.username()?);
     let verified = !stored_unread(args.base.no_verify, unverified);
     emit_login_result(ctx, &status, login_result(&status, verified));
     Ok(())
@@ -358,7 +370,8 @@ fn unverified_warning(undecided: &Undecided) -> String {
         crate::client::edge_block_advice()
     } else {
         format!(
-            "A later read, such as `m1f accounts list`, may settle it; if reads keep failing, \
+            "A later read, such as `m1f accounts list --profile <NAME>`, may settle it; if reads \
+             keep failing, \
              run `{}`.",
             auth0::RELOGIN
         )
@@ -382,19 +395,37 @@ fn prove_then_store(
 }
 
 /// Persist the identity up front so a follow-up `--code` run and `auth status`
-/// both know who we are. Not on a keychain pointed elsewhere: this is not the real
-/// session, so it must not change the real config.
-fn remember_username(
-    creds: &CredentialStore,
-    store: &ConfigStore,
-    username: &str,
+/// both know who we are: in the profile's settings, and for the profile that
+/// adopted the session from before profiles at the top level too, where the
+/// release before profiles reads it.
+fn remember_username(ctx: &Ctx, username: &str) -> Result<(), CliError> {
+    set_identity(ctx, |s, top| {
+        s.username = Some(username.to_string());
+        if let Some(top) = top {
+            top.username = Some(username.to_string());
+        }
+    })
+}
+
+/// Change this profile's settings under the config lock, as they are in the file
+/// now. `change` gets the top-level config as well when this profile adopted the
+/// session from before profiles, whose settings are kept there.
+pub fn set_identity(
+    ctx: &Ctx,
+    change: impl Fn(&mut Settings, Option<&mut Config>),
 ) -> Result<(), CliError> {
-    if keychain_redirected(creds) {
-        return Ok(());
-    }
-    let mut cfg: Config = store.load()?;
-    cfg.username = Some(username.to_string());
-    store.save(&cfg)
+    let adopted = adopted(&ctx.profile);
+    crate::config::update_with_copy(ctx.config, |cfg: &mut Config| {
+        let name = cfg.profiles.holder(&ctx.profile)?;
+        let mut settings: Settings = cfg.profiles.settings(&name)?;
+        let mut top = cfg.clone();
+        change(&mut settings, adopted.then_some(&mut top));
+        if adopted {
+            cfg.username = top.username;
+            cfg.account = top.account;
+        }
+        cfg.profiles.set_settings(&name, &settings)
+    })
 }
 
 fn refuse_overwrite(ctx: &Ctx, args: &LoginCmdArgs) -> Result<(), CliError> {
@@ -418,12 +449,17 @@ fn refuse_stored(stored: bool, overwrite: bool) -> Result<(), CliError> {
 /// for the next sign-in, unless a scratch one was asked for
 /// ([`scratch_profile`]).
 fn browser_sign_in(ctx: &Ctx, args: &LoginCmdArgs) -> Result<(), CliError> {
-    let scratch = scratch_profile(ctx.creds, args);
+    let scratch = scratch_profile(args);
     // The keychain check comes before the window: a sign-in the owner has
     // finished is not thrown away for want of --overwrite.
     refuse_overwrite(ctx, args)?;
     ctx.before_signin()?;
-    let launch = browser_launch(scratch, ctx.common.quiet, args.retry_hint());
+    let launch = browser_launch(
+        scratch,
+        ctx.common.quiet,
+        ctx.named(&args.retry_hint()),
+        (!adopted(&ctx.profile)).then(|| ctx.profile.storage()),
+    );
     let endpoint = ctx.cfg.base_url();
     let verbose = ctx.common.verbose;
     let no_verify = args.base.no_verify;
@@ -438,31 +474,65 @@ fn browser_sign_in(ctx: &Ctx, args: &LoginCmdArgs) -> Result<(), CliError> {
             }
         })
     });
-    through_the_window(
-        scratch,
-        || pk_cli_browser::capture(launch, &capture, DEFAULT_TIMEOUT),
-        |bundle| {
-            let unverified = memory
-                .unverified
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            store_session(ctx, args, &bundle, unverified.as_ref())
+    // The window, the store and the profile's removal meanwhile, in cli-common's
+    // order: the profile is checked before Chrome opens and again under the lock
+    // before anything is stored, and a browser profile made for a profile removed
+    // meanwhile is forgotten.
+    let stored = pk_cli_auth::profile::browser_signin(
+        &ctx.store.lock,
+        || Ok(ctx.config.load::<Config>()?.profiles),
+        &ctx.profile,
+        || {
+            let mut taken = None;
+            through_the_window(
+                scratch,
+                || pk_cli_browser::capture(launch, &capture, DEFAULT_TIMEOUT),
+                |bundle| {
+                    taken = Some(bundle);
+                    Ok(())
+                },
+            )?;
+            taken.ok_or_else(|| CliError::Other("the browser capture read no session".into()))
         },
-    )
+        |_, bundle| {
+            ctx.store
+                .put_tokens(&ctx.profile, &bundle)
+                .map(|()| bundle)
+                .map_err(|e| failed_sign_in(e, scratch))
+        },
+        |_| browser_profiles::forget(&ctx.profile),
+    )?;
+    let unverified = memory
+        .unverified
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    stored_session(ctx, args, &stored, unverified.as_ref())
 }
 
 /// The window's Chrome. The page keeps the session's tokens in `localStorage`, and
 /// a refresh token left on disk could be presented by a later window after `m1f`
 /// has retired it, which Auth0 answers by revoking the whole family. So the kept
 /// profile keeps its cookies and never its site storage.
-fn browser_launch(scratch: bool, quiet: bool, hint: String) -> Launch {
-    Launch::new(crate::BIN)
+///
+/// `named` is the profile's own browser profile, by its storage name; `None` is the
+/// one kept before profiles, which the profile that adopted that session keeps.
+fn browser_launch(
+    scratch: bool,
+    quiet: bool,
+    hint: String,
+    named: Option<&pk_cli_core::StorageName>,
+) -> Launch {
+    let launch = Launch::new(crate::BIN)
         .url(crate::client::WEB_ORIGIN)
         .clear_site_storage(true)
         .fresh_profile(scratch)
         .quiet(quiet)
-        .login_hint(hint)
+        .login_hint(hint);
+    match named {
+        Some(storage) => launch.profile_name(storage),
+        None => launch,
+    }
 }
 
 /// A browser sign-in from the window on, with every way it can fail in one
@@ -497,17 +567,11 @@ fn through_the_window(
         .map_err(|e| failed_sign_in(e, scratch))
 }
 
-/// Whether this sign-in runs in a scratch profile: `--fresh-profile`, or a
-/// keychain pointed away from the real session, which must not sign in from the
-/// real session's cookies.
-fn scratch_profile(creds: &CredentialStore, args: &LoginCmdArgs) -> bool {
-    args.browser.fresh_profile || keychain_redirected(creds)
-}
-
-/// Whether `M1F_KEYCHAIN_SERVICE` has this run on another keychain service. The
-/// kept profile has no such variable: there is only the real one.
-fn keychain_redirected(creds: &CredentialStore) -> bool {
-    creds.service() != CredentialStore::for_binary(crate::BIN).service()
+/// Whether this sign-in runs in a scratch profile: `--fresh-profile`, or a run on
+/// the tests' keychain files ([`hermetic`]), which must not sign in from the owner's
+/// cookies.
+fn scratch_profile(args: &LoginCmdArgs) -> bool {
+    args.browser.fresh_profile || hermetic()
 }
 
 /// Whether a sign-in runs in the kept profile: not in a scratch one, and only
@@ -521,7 +585,8 @@ fn keeps_profile(scratch: bool) -> bool {
 /// owner may move on and never log out.
 const PROFILE_STAYS: &str = "The browser profile stays on disk with what that window left in it, \
                              which can be a live session; once no window is using it, `m1f auth \
-                             logout` removes it and clears any stored session with it, and \
+                             logout --profile <NAME>` removes it and clears any stored session \
+                             with it, and \
                              `--fresh-profile` signs in without it.";
 
 /// A failed sign-in, saying that the kept profile stays. A scratch one is
@@ -754,29 +819,33 @@ pub fn status(ctx: &Ctx) -> Result<(), CliError> {
     let bundle = ctx.tokens()?;
     if bundle.is_none() && ctx.pending()?.is_some() && !ctx.common.quiet {
         eprintln!(
-            "a login is awaiting a verification code — finish with `m1f auth login --code <CODE>`"
+            "{}",
+            ctx.named(
+                "a login is awaiting a verification code — finish with `m1f auth login --code \
+                 <CODE> --profile <NAME>`"
+            )
         );
     }
-    let mut status = status_dto(ctx, bundle.as_ref(), ctx.cfg.username.as_deref());
-    status.browser_profile = browser_profile_status(ctx.creds, ctx.common.quiet, || {
-        pk_cli_browser::profile_exists(crate::BIN)
+    let mut status = status_dto(ctx, bundle.as_ref(), ctx.username()?);
+    status.browser_profile = browser_profile_status(hermetic(), ctx.common.quiet, || {
+        browser_profiles::exists(&ctx.profile)
     });
     status.emit(ctx.common.json);
     Ok(())
 }
 
 /// `auth status`'s browser field: whether a `--browser` sign-in keeps a profile
-/// here. A kept profile, not a signed-in one. A keychain pointed away from the real
-/// session signs in from a scratch profile, so it reports none and reads nothing of
-/// the real one's. `auth status` works whatever state the CLI is in, so a profile
-/// that needs repair is a warning and leaves the field out. The check is passed in:
-/// the binary binds `profile_exists`, the tests `profile_exists_in` under a temp dir.
+/// here for this profile. A kept profile, not a signed-in one. A run on the tests'
+/// keychain files signs in from a scratch profile, so it reports none and reads
+/// nothing of the owner's. `auth status` works whatever state the CLI is in, so a
+/// profile that needs repair is a warning and leaves the field out. The check is
+/// passed in: the binary binds `browser_profiles::exists`, the tests a temp dir.
 fn browser_profile_status(
-    creds: &CredentialStore,
+    hermetic: bool,
     quiet: bool,
     exists: impl FnOnce() -> Result<bool, BrowserError>,
 ) -> Option<bool> {
-    if keychain_redirected(creds) {
+    if hermetic {
         return None;
     }
     match exists() {
@@ -790,15 +859,15 @@ fn browser_profile_status(
     }
 }
 
-pub fn logout(ctx: &Ctx, store: &ConfigStore, args: &LogoutArgs) -> Result<(), CliError> {
+pub fn logout(ctx: &Ctx, args: &LogoutArgs) -> Result<(), CliError> {
     let done = run_logout(
-        ctx.creds,
+        hermetic(),
         args.forget,
+        &ctx.named("m1f auth logout --profile <NAME>"),
         || ctx.forget_tokens(),
         || ctx.clear_pending(),
-        || store.clear().map(|_| ()),
-        || CredentialStore::for_binary(crate::BIN).delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT),
-        || pk_cli_browser::forget_profile(crate::BIN),
+        || forget_identity(ctx),
+        || browser_profiles::forget(&ctx.profile),
     )?;
     if !ctx.common.quiet {
         eprintln!("{done}");
@@ -810,27 +879,41 @@ pub fn logout(ctx: &Ctx, store: &ConfigStore, args: &LogoutArgs) -> Result<(), C
     Ok(())
 }
 
+/// `--forget`'s part: the profile's username and default account (for the profile
+/// that adopted the session from before profiles, the top-level ones it reads), then
+/// the vault's key once no entry is left in it. The config file stays: it holds the
+/// other profiles, and this one stays listed until `profiles remove`.
+fn forget_identity(ctx: &Ctx) -> Result<(), CliError> {
+    set_identity(ctx, |s, top| {
+        *s = Settings::default();
+        if let Some(top) = top {
+            top.username = None;
+            top.account = None;
+        }
+    })?;
+    ctx.store.vault.clear_if_empty().map(drop)
+}
+
 /// `auth logout`'s steps, each attempted whatever an earlier one did: one that
 /// fails must not leave a session behind in the others. If any fails, the error
 /// says what is cleared and what remains, with the first failure's exit code.
-/// Otherwise this is the status line.
+/// Otherwise this is the status line. `finish` is the command that runs it again.
 ///
 /// The steps are passed in so a test can fail any of them and reach neither the
 /// keychain nor the owner's real profile: the binary binds the last to
-/// `forget_profile(BIN)`, the tests to `forget_profile_in` under a temp dir. That
-/// profile holds M1's cookies, browsing history and cache, so a logout removes it
-/// and the next sign-in starts signed out.
+/// `browser_profiles::forget`, the tests to a temp dir. That profile holds M1's
+/// cookies, browsing history and cache, so a logout removes it and the next
+/// sign-in starts signed out.
 ///
-/// With `M1F_KEYCHAIN_SERVICE` set, this logout clears some other service's
-/// tokens, and the real session is still there. The profile and the config have no
-/// such variable, so both are left alone, and the line says so.
+/// On the tests' keychain files ([`hermetic`]) the owner's browser profile is left
+/// alone, and the line says so.
 fn run_logout(
-    creds: &CredentialStore,
+    hermetic: bool,
     forgot: bool,
+    finish: &str,
     session: impl FnOnce() -> Result<(), CliError>,
     pending: impl FnOnce() -> Result<(), CliError>,
     identity: impl FnOnce() -> Result<(), CliError>,
-    connector_token: impl FnOnce() -> Result<bool, CliError>,
     forget_profile: impl FnOnce() -> Result<bool, BrowserError>,
 ) -> Result<String, CliError> {
     let mut steps = LogoutSteps::default();
@@ -838,54 +921,29 @@ fn run_logout(
     if let Err(e) = pending() {
         steps.failed("a half-finished login", e);
     }
-    let redirected = keychain_redirected(creds);
-    if forgot && !redirected {
-        steps.step("the config identity", identity());
-        // Nothing records whether `mcp --new-token` ran, so this delete is ungated.
-        match connector_token() {
-            Ok(removed) => steps.token_removed = removed,
-            Err(e) => steps.failed("the connector token", e),
-        }
+    if forgot {
+        steps.step("the stored identity", identity());
     }
-    let token_removed = steps.token_removed;
-    let removed = if redirected {
-        steps.remains(
-            "the browser profile and the config, left because M1F_KEYCHAIN_SERVICE is set",
-        );
+    let removed = if hermetic {
+        steps.remains("the browser profile, left because the keychain is the tests' files");
         false
     } else {
         steps.browser(forget_profile)
     };
-    let finish = format!(
-        "{} auth logout{}",
-        crate::BIN,
-        if forgot { " --forget" } else { "" }
-    );
+    let finish = format!("{finish}{}", if forgot { " --forget" } else { "" });
     steps.report(&finish)?;
-    Ok(if redirected {
-        format!(
-            "logged out of keychain service `{}` (stored tokens cleared); browser profile and \
-             config left in place, because M1F_KEYCHAIN_SERVICE is set",
-            creds.service()
-        )
+    Ok(if hermetic {
+        "logged out (stored tokens cleared); the browser profile is left in place, because \
+         the keychain is the tests' files"
+            .to_string()
     } else {
         format!(
-            "logged out (stored tokens cleared{}{}){}",
+            "logged out (stored tokens cleared{})",
             if removed {
                 "; browser profile removed"
             } else {
                 ""
             },
-            if token_removed {
-                "; connector token removed"
-            } else {
-                ""
-            },
-            if token_removed {
-                format!("\n{}", pk_cli_mcp::stop_note(crate::BIN))
-            } else {
-                String::new()
-            }
         )
     })
 }
@@ -898,8 +956,6 @@ struct LogoutSteps {
     reasons: Vec<String>,
     first: Option<CliError>,
     finish_when: Option<&'static str>,
-    /// A rerun finds no item, so the run that removed it owes the note, whatever else fails.
-    token_removed: bool,
 }
 
 impl LogoutSteps {
@@ -959,10 +1015,7 @@ impl LogoutSteps {
         let Some(first) = self.first else {
             return Ok(());
         };
-        let mut cleared = self.cleared;
-        if self.token_removed {
-            cleared.push("the connector token".to_string());
-        }
+        let cleared = self.cleared;
         let cleared = match cleared.len() {
             0 => "nothing is cleared".to_string(),
             1 => format!("{} is cleared", cleared[0]),
@@ -977,13 +1030,10 @@ impl LogoutSteps {
             _ => "Fix those, then run",
         };
         let reasons = self.reasons.join(". ");
-        let mut message = format!(
+        let message = format!(
             "partly logged out: {cleared} and {remains}. {reasons}. {when} `{finish}` again to \
              finish."
         );
-        if self.token_removed {
-            message = format!("{message}\n{}", pk_cli_mcp::stop_note(crate::BIN));
-        }
         // The exit code is the first failure's. `Keychain` and `Other` share theirs,
         // and `Other` puts no "keychain error:" in front of the whole report. A held
         // refresh lock is `Upstream`: exit 5 comes only with that variant's prefix.
@@ -1017,12 +1067,13 @@ pub fn set_credential(ctx: &Ctx, args: &SetCredentialArgs) -> Result<(), CliErro
     ctx.lock_usable()?;
     let secret = args.source.read(None)?;
     let bundle = parse_credential(secret.expose())?;
+    ctx.before_signin()?;
     ctx.store_login(&bundle)?;
     if !ctx.common.quiet {
         eprintln!("session stored (unverified) in the OS keychain");
     }
     if ctx.common.json {
-        let status = status_dto(ctx, Some(&bundle), ctx.cfg.username.as_deref());
+        let status = status_dto(ctx, Some(&bundle), ctx.username()?);
         output::json(&unread_result(&status));
     }
     Ok(())
@@ -1087,7 +1138,9 @@ pub fn refresh_tokens(ctx: &Ctx, refresh_token: &str) -> Result<TokenBundle, Cli
     crate::client::check_did_succeed(&data)?;
 
     let mut bundle = extract_tokens(&data).ok_or_else(|| {
-        CliError::Auth("refreshing the session returned no token — run `m1f auth login`".into())
+        CliError::Auth(ctx.named(
+            "refreshing the session returned no token — run `m1f auth login --profile <NAME>`",
+        ))
     })?;
     // Refresh tokens **rotate** on this API: the response carries a new one and
     // M1 retires the old. Keeping the old value would work exactly once and
@@ -1098,13 +1151,10 @@ pub fn refresh_tokens(ctx: &Ctx, refresh_token: &str) -> Result<TokenBundle, Cli
     Ok(bundle)
 }
 
-fn status_dto(ctx: &Ctx, bundle: Option<&TokenBundle>, username: Option<&str>) -> AuthStatus {
+fn status_dto(ctx: &Ctx, bundle: Option<&TokenBundle>, username: Option<String>) -> AuthStatus {
     let mut status = AuthStatus::new(true, false, method_of(bundle));
-    status.username = username.map(str::to_string);
-    status.account = ctx
-        .account_override
-        .map(str::to_string)
-        .or_else(|| ctx.cfg.account.clone());
+    status.username = username;
+    status.account = ctx.selected_account().ok().flatten();
     status.credential_in_keychain = Some(bundle.is_some());
     if let Some(b) = bundle {
         let expires_at = b
@@ -1155,13 +1205,14 @@ fn resolve_username(ctx: &Ctx, args: &LoginCmdArgs) -> Result<String, CliError> 
     if let Some(u) = &args.username {
         return Ok(u.clone());
     }
-    if let Some(u) = &ctx.cfg.username {
-        return Ok(u.clone());
+    if let Some(u) = ctx.username()? {
+        return Ok(u);
     }
     if !ctx.common.interactive() {
-        return Err(CliError::Usage(
-            "no username — pass --username <EMAIL> or run `m1f config set username <EMAIL>`".into(),
-        ));
+        return Err(CliError::Usage(ctx.named(
+            "no username — pass --username <EMAIL> or run `m1f config set username <EMAIL> \
+             --profile <NAME>`",
+        )));
     }
     eprint!("M1 email: ");
     use std::io::Write;
@@ -1512,7 +1563,10 @@ mod tests {
             quiet[0].contains("stored unverified: dummy cause."),
             "{quiet:?}"
         );
-        assert!(quiet[0].contains("`m1f accounts list`"), "{quiet:?}");
+        assert!(
+            quiet[0].contains("`m1f accounts list --profile <NAME>`"),
+            "{quiet:?}"
+        );
         assert!(!quiet[0].contains("auth status"), "{quiet:?}");
 
         let loud = stored_notes(false, false, Some(&undecided("dummy cause")), stored);
@@ -1551,15 +1605,8 @@ mod tests {
     /// and building its status reads no keychain.
     #[test]
     fn auth_status_leaves_verified_off() {
-        let common = pk_cli_core::CommonArgs::default();
-        let cfg = Config::default();
-        let creds = CredentialStore::new("m1f-dummy-service");
-        let ctx = Ctx {
-            common: &common,
-            cfg: &cfg,
-            creds: &creds,
-            account_override: None,
-        };
+        let w = crate::commands::tests::World::new(None);
+        let ctx = w.ctx(None);
         let bundle = crate::auth0::parse_browser_capture(
             &crate::auth0::tests::cache_entry(&live_token()).to_string(),
         )
@@ -1872,7 +1919,7 @@ mod tests {
     /// What `m1f` builds for a sign-in, running the stand-in under `root`.
     #[cfg(unix)]
     fn launch_under(root: &std::path::Path, chrome: &std::path::Path) -> Launch {
-        browser_launch(false, true, "dummy-hint".to_string())
+        browser_launch(false, true, "dummy-hint".to_string(), None)
             .chrome(chrome)
             .ctrl_c(false)
             .profile_root(root)
@@ -1911,7 +1958,7 @@ mod tests {
     fn auth_status_reports_the_kept_profile() {
         let root = tempfile::tempdir().unwrap();
         let exists = || pk_cli_browser::profile_exists_in(root.path(), crate::BIN);
-        let field = || browser_profile_status(&real_store(), true, exists);
+        let field = || browser_profile_status(false, true, exists);
         assert_eq!(field(), Some(false));
 
         let parent = root.path().join(format!("piekstra.{}", crate::BIN));
@@ -1928,17 +1975,6 @@ mod tests {
         assert_eq!(field(), None);
         status.browser_profile = field();
         assert!(status.to_json().get("browser_profile").is_none());
-    }
-
-    /// A keychain pointed away from the real session has no kept profile of its
-    /// own, and does not read the real one's.
-    #[test]
-    fn a_redirected_keychain_reports_no_kept_profile() {
-        let elsewhere = CredentialStore::new("m1f-dummy-service");
-        let field = browser_profile_status(&elsewhere, true, || {
-            panic!("a redirected keychain must not look at the real profile")
-        });
-        assert_eq!(field, None);
     }
 
     /// A profile a sign-in is using is refused, exit 1, and left alone, and the
@@ -1962,7 +1998,7 @@ mod tests {
             "only the browser profile remains",
             "log out again",
             "Once that window is closed",
-            "`m1f auth logout` again",
+            "`m1f auth logout --profile home` again",
         ] {
             assert!(message.contains(needle), "missing {needle:?} in: {message}");
         }
@@ -1979,12 +2015,6 @@ mod tests {
             "logged out (stored tokens cleared; browser profile removed)"
         );
         assert!(!profile.exists());
-    }
-
-    /// `CredentialStore` touches the keychain only when read or written, so
-    /// these never do.
-    fn real_store() -> CredentialStore {
-        CredentialStore::for_binary(crate::BIN)
     }
 
     /// The failures a sign-in can end in once Chrome has run in the profile,
@@ -2010,7 +2040,10 @@ mod tests {
                 message.contains("browser profile stays on disk"),
                 "{message}"
             );
-            assert!(message.contains("`m1f auth logout`"), "{message}");
+            assert!(
+                message.contains("`m1f auth logout --profile <NAME>`"),
+                "{message}"
+            );
         }
     }
 
@@ -2146,7 +2179,7 @@ mod tests {
             );
             let wait = warning.find("wait or try another network").unwrap();
             let login = warning
-                .find("only if reads still fail after that, run `m1f auth login --browser --overwrite`")
+                .find("only if reads still fail after that, run `m1f auth login --browser --overwrite --profile <NAME>`")
                 .unwrap();
             assert!(wait < login, "{warning}");
             assert!(!warning.contains("reads keep failing"), "{warning}");
@@ -2175,10 +2208,13 @@ mod tests {
             assert!(!why.edge, "{why:?}");
             let warning = unverified_warning(&why);
             assert!(warning.contains("stored unverified"), "{warning}");
-            assert!(warning.contains("`m1f accounts list`"), "{warning}");
+            assert!(
+                warning.contains("`m1f accounts list --profile <NAME>`"),
+                "{warning}"
+            );
             assert!(
                 warning.ends_with(
-                    "if reads keep failing, run `m1f auth login --browser --overwrite`."
+                    "if reads keep failing, run `m1f auth login --browser --overwrite --profile <NAME>`."
                 ),
                 "{warning}"
             );
@@ -2236,7 +2272,7 @@ mod tests {
             let warning = unverified_warning(&why);
             assert!(!warning.contains("Nothing was stored"), "{warning}");
             assert!(
-                warning.contains("`m1f auth login --browser --overwrite`"),
+                warning.contains("`m1f auth login --browser --overwrite --profile <NAME>`"),
                 "{warning}"
             );
         }
@@ -2296,123 +2332,50 @@ mod tests {
     }
 
     #[test]
-    fn a_forget_removes_the_connector_token_and_says_what_that_does_not_end() {
+    fn a_plain_logout_keeps_the_identity() {
         let line = run_logout(
-            &real_store(),
-            true,
-            || Ok(()),
-            || Ok(()),
-            || Ok(()),
-            || Ok(true),
-            || Ok(false),
-        )
-        .unwrap();
-        assert!(line.contains("connector token removed"), "{line}");
-        assert!(line.contains("keeps accepting the token"), "{line}");
-    }
-
-    /// The retry finds no item, so the partial failure is the only run that can say this.
-    #[test]
-    fn a_partial_forget_still_says_the_token_went_and_what_that_does_not_end() {
-        let e = run_logout(
-            &real_store(),
-            true,
-            || Ok(()),
-            || Ok(()),
-            || Ok(()),
-            || Ok(true),
-            || Err(BrowserError::ProfileInUse("dummy".into())),
-        )
-        .unwrap_err();
-        let says = e.to_string();
-        assert!(says.contains("the connector token"), "{says}");
-        assert!(says.contains("keeps accepting the token"), "{says}");
-    }
-
-    #[test]
-    fn a_forget_that_could_not_remove_the_connector_token_says_so() {
-        let e = run_logout(
-            &real_store(),
-            true,
-            || Ok(()),
-            || Ok(()),
-            || Ok(()),
-            || Err(CliError::Keychain("dummy: denied".into())),
-            || Ok(false),
-        )
-        .unwrap_err();
-        assert!(e.to_string().contains("the connector token"), "{e}");
-    }
-
-    #[test]
-    fn a_plain_logout_leaves_the_connector_token() {
-        let line = run_logout(
-            &real_store(),
             false,
+            false,
+            FINISH,
             || Ok(()),
             || Ok(()),
-            || panic!("a plain logout keeps the config"),
-            || panic!("a plain logout keeps the connector token"),
+            || panic!("a plain logout keeps the username and account"),
             || Ok(false),
         )
         .unwrap();
-        assert!(!line.contains("connector token"), "{line}");
+        assert_eq!(line, "logged out (stored tokens cleared)");
     }
 
-    /// `M1F_KEYCHAIN_SERVICE` moves the keychain, not the profile: a logout under
-    /// it must never reach the real one, and says it left it.
+    /// On the tests' keychain files a logout never reaches the owner's browser
+    /// profile, and says it left it.
     #[test]
-    fn a_redirected_keychain_leaves_the_real_profile_alone() {
-        let elsewhere = CredentialStore::new("m1f-dummy-service");
-        assert!(keychain_redirected(&elsewhere));
-        assert!(!keychain_redirected(&real_store()));
-
+    fn a_hermetic_logout_leaves_the_browser_profile_alone() {
         let line = run_logout(
-            &elsewhere,
             true,
+            true,
+            FINISH,
             || Ok(()),
             || Ok(()),
-            || panic!("a logout under a redirected keychain must not touch the config"),
-            || panic!("a logout under a redirected keychain must not touch the connector token"),
-            || panic!("a logout under a redirected keychain must not touch the profile"),
+            || Ok(()),
+            || panic!("a hermetic logout must not touch the browser profile"),
         )
         .unwrap();
-        for needle in [
-            "m1f-dummy-service",
-            "browser profile and config left in place",
-            "M1F_KEYCHAIN_SERVICE",
-        ] {
-            assert!(line.contains(needle), "missing {needle:?} in: {line}");
-        }
-
-        // Naming the real service is the real logout.
-        let same = CredentialStore::new(real_store().service().to_string());
-        let line = run_logout(
-            &same,
-            false,
-            || Ok(()),
-            || Ok(()),
-            || Ok(()),
-            || Ok(false),
-            || Ok(true),
-        )
-        .unwrap();
-        assert!(line.contains("browser profile removed"), "{line}");
-
-        // A failure under it still never reaches the profile, and says it stayed.
+        assert!(line.contains("browser profile is left in place"), "{line}");
         let err = run_logout(
-            &elsewhere,
+            true,
             false,
+            FINISH,
             || Err(CliError::Keychain("dummy: could not delete".into())),
             || Ok(()),
             || Ok(()),
-            || Ok(false),
-            || panic!("a logout under a redirected keychain must not touch the profile"),
+            || panic!("a hermetic logout must not touch the browser profile"),
         )
         .unwrap_err();
-        let message = err.to_string();
-        assert!(message.contains("M1F_KEYCHAIN_SERVICE"), "{message}");
+        assert!(err.to_string().contains("the tests' files"), "{err}");
     }
+
+    /// Run as `--profile home`.
+    const FINISH: &str = "m1f auth logout --profile home";
 
     /// Logout with every step but the profile's succeeding.
     fn logout_with(
@@ -2420,12 +2383,12 @@ mod tests {
         forget: impl FnOnce() -> Result<bool, BrowserError>,
     ) -> Result<String, CliError> {
         run_logout(
-            &real_store(),
+            false,
             forgot,
+            FINISH,
             || Ok(()),
             || Ok(()),
             || Ok(()),
-            || Ok(false),
             forget,
         )
     }
@@ -2452,7 +2415,7 @@ mod tests {
                 keychain,
                 ok,
                 ok,
-                &["the config identity", "the browser profile"],
+                &["the stored identity", "the browser profile"],
                 &["only the stored session remains"],
             ),
             (
@@ -2461,7 +2424,7 @@ mod tests {
                 ok,
                 &[
                     "the stored session",
-                    "the config identity",
+                    "the stored identity",
                     "the browser profile",
                 ],
                 &["only a half-finished login remains"],
@@ -2471,7 +2434,7 @@ mod tests {
                 ok,
                 config,
                 &["the stored session", "the browser profile"],
-                &["only the config identity remains"],
+                &["only the stored identity remains"],
             ),
         ];
         for (session, pending, identity, cleared, remains) in cases {
@@ -2481,12 +2444,12 @@ mod tests {
                 run()
             };
             let err = run_logout(
-                &real_store(),
+                false,
                 true,
+                FINISH,
                 || track("session", session),
                 || track("pending", pending),
                 || track("identity", identity),
-                || Ok(false),
                 || {
                     ran.borrow_mut().push("profile");
                     Ok(true)
@@ -2503,7 +2466,10 @@ mod tests {
             for needle in cleared.iter().chain(remains) {
                 assert!(message.contains(needle), "missing {needle:?} in: {message}");
             }
-            for needle in ["dummy: could not", "`m1f auth logout --forget` again"] {
+            for needle in [
+                "dummy: could not",
+                "`m1f auth logout --profile home --forget` again",
+            ] {
                 assert!(message.contains(needle), "missing {needle:?} in: {message}");
             }
             // Built from the inner messages, with no prefix in front or inside.
@@ -2516,12 +2482,12 @@ mod tests {
     #[test]
     fn a_failed_logout_exits_with_the_first_failures_code() {
         let err = run_logout(
-            &real_store(),
             false,
+            false,
+            FINISH,
             || Err(CliError::Auth("dummy first".into())),
             || Ok(()),
             || panic!("--forget was not asked for"),
-            || Ok(false),
             || Err(BrowserError::ProfileInUse("dummy second".into())),
         )
         .unwrap_err();
@@ -2533,19 +2499,19 @@ mod tests {
             "the stored session and the browser profile remain",
             "dummy first",
             "dummy second",
-            "Fix those, then run `m1f auth logout` again",
+            "Fix those, then run `m1f auth logout --profile home` again",
         ] {
             assert!(message.contains(needle), "missing {needle:?} in: {message}");
         }
 
         // A refresh lock held past the wait: the prefix once, and not inside.
         let err = run_logout(
-            &real_store(),
             false,
+            false,
+            FINISH,
             || Err(CliError::Upstream("dummy: lock held".into())),
             || Err(CliError::Keychain("dummy second".into())),
             || panic!("--forget was not asked for"),
-            || Ok(false),
             || Ok(true),
         )
         .unwrap_err();
@@ -2560,12 +2526,12 @@ mod tests {
 
         // On its own: the tokens are gone, so the report does not say they remain.
         let err = run_logout(
-            &real_store(),
             false,
+            false,
+            FINISH,
             || Err(CliError::Upstream("dummy: lock held".into())),
             || Ok(()),
             || panic!("--forget was not asked for"),
-            || Ok(false),
             || Ok(false),
         )
         .unwrap_err();
@@ -2580,58 +2546,21 @@ mod tests {
         );
         assert!(!message.contains("nothing is cleared"), "{message}");
         assert!(
-            message.contains("As that says, run `m1f auth logout`"),
+            message.contains("As that says, run `m1f auth logout --profile home`"),
             "{message}"
         );
 
         let err = run_logout(
-            &real_store(),
             false,
+            false,
+            FINISH,
             || Ok(()),
             || Ok(()),
             || panic!("--forget was not asked for"),
-            || Ok(false),
             || Err(BrowserError::Profile("dummy".into())),
         )
         .unwrap_err();
         assert_eq!(err.exit_code(), 1, "{err}");
-    }
-
-    /// A sign-in on a keychain pointed elsewhere leaves the real config alone.
-    #[test]
-    fn a_redirected_keychain_writes_no_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let store = ConfigStore::new(crate::BIN).with_override(Some(path.clone()));
-
-        let elsewhere = CredentialStore::new("m1f-dummy-service");
-        remember_username(&elsewhere, &store, "owner@example.invalid").unwrap();
-        assert!(!path.exists(), "the real config must not be written");
-
-        remember_username(&real_store(), &store, "owner@example.invalid").unwrap();
-        let saved: Config = store.load().unwrap();
-        assert_eq!(saved.username.as_deref(), Some("owner@example.invalid"));
-    }
-
-    /// A keychain pointed elsewhere signs in through a scratch profile too, so
-    /// it cannot read the real session out of the kept one.
-    #[test]
-    fn a_redirected_keychain_signs_in_from_a_scratch_profile() {
-        let parse = |flags: &[&str]| {
-            let mut argv = vec!["test"];
-            argv.extend_from_slice(flags);
-            <LoginCmdArgs as clap::Args>::augment_args(clap::Command::new("test"))
-                .try_get_matches_from(argv)
-                .and_then(|m| <LoginCmdArgs as clap::FromArgMatches>::from_arg_matches(&m))
-                .unwrap()
-        };
-        let elsewhere = CredentialStore::new("m1f-dummy-service");
-        assert!(scratch_profile(&elsewhere, &parse(&["--browser"])));
-        assert!(!scratch_profile(&real_store(), &parse(&["--browser"])));
-        assert!(scratch_profile(
-            &real_store(),
-            &parse(&["--browser", "--fresh-profile"])
-        ));
     }
 
     /// A profile that needs repair is refused, not followed: a symlink's
@@ -2652,11 +2581,11 @@ mod tests {
         assert_eq!(err.exit_code(), 1, "{err}");
         let message = err.to_string();
         for needle in [
-            "the stored session and the config identity are cleared",
+            "the stored session and the stored identity are cleared",
             "only the browser profile remains",
             "symlink",
             "Repair or delete that path",
-            "`m1f auth logout --forget` again",
+            "`m1f auth logout --profile home --forget` again",
         ] {
             assert!(message.contains(needle), "missing {needle:?} in: {message}");
         }

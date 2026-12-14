@@ -1235,7 +1235,7 @@ fn the_shortened_list_arguments_keep_their_limits_and_choices() {
 fn a_missing_session_asks_for_the_browser_login_in_a_terminal() {
     let t = tools();
     *t.source().fail.lock().unwrap() = Some(CliError::Auth(
-        "not logged in — run `m1f auth login --browser`".into(),
+        "not logged in — run `m1f auth login --browser --profile <NAME>`".into(),
     ));
     for name in [
         PORTFOLIO_TOOL,
@@ -1248,7 +1248,7 @@ fn a_missing_session_asks_for_the_browser_login_in_a_terminal() {
         assert!(text.starts_with("auth:"), "{name}: {text}");
         assert!(
             text.contains(
-                "Ask the user to run `m1f auth login --browser --overwrite` in a terminal"
+                "Ask the user to run `m1f auth login --browser --overwrite --profile <NAME>` in a terminal"
             ),
             "{name}: {text}"
         );
@@ -1289,7 +1289,7 @@ fn an_html_401_asks_for_the_sign_in() {
     let text = err(&call(&t, PORTFOLIO_TOOL, json!({}))).to_string();
     assert!(text.starts_with("auth:"), "{text}");
     assert!(
-        text.contains("Ask the user to run `m1f auth login --browser --overwrite` in a terminal"),
+        text.contains("Ask the user to run `m1f auth login --browser --overwrite --profile <NAME>` in a terminal"),
         "{text}"
     );
 }
@@ -1306,6 +1306,9 @@ fn a_provider_failure_is_upstream_not_the_arguments() {
 #[test]
 fn the_instructions_name_the_browser_login_and_read_only_access() {
     let text = pk_cli_mcp::instructions(&tools());
-    assert!(text.contains("`m1f auth login --browser`"), "{text}");
+    assert!(
+        text.contains("`m1f auth login --browser --profile <NAME>`"),
+        "{text}"
+    );
     assert!(text.contains("read-only"), "{text}");
 }

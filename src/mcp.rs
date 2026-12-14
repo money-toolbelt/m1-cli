@@ -14,14 +14,18 @@
 //!
 //! Provider access goes through [`Source`], the per-target seam of
 //! cli-common's MCP profile (DESIGN.md §2.3); the tests run every tool
-//! offline against the fixtures through it. [`LiveSource`] signs in with the
-//! session `m1f auth login --browser` stored in the keychain, and only when
-//! a tool is called: listing the tools touches no credential. It never
-//! signs in itself: a missing or dead session is an auth error naming that
-//! command.
+//! offline against the fixtures through it. [`LiveSource`] reads the session
+//! `m1f auth login --browser --profile <NAME>` stored for the profile the server
+//! was started with (`m1f mcp --profile <NAME>`, pinned by its storage name, so a
+//! rename is followed and a removal refused), and only when a tool is called:
+//! listing the tools touches no credential and needs no profile. It never signs
+//! in itself: a missing or dead session is an auth error naming that command.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
+
+use pk_cli_config::profile::Pinned;
+use pk_cli_config::ConfigStore;
 
 use pk_cli_core::{dates, CliError, CommonArgs, Money, RangeArgs};
 use pk_cli_documents::Document;
@@ -30,7 +34,6 @@ use pk_cli_mcp::{
     hold_within, parse_args, ListArgs, Order, Page, PageRequest, PositionKey, PositionRequest,
     Server, ToolDef, ToolError, ToolOutput, Toolset,
 };
-use pk_cli_secrets::CredentialStore;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -39,6 +42,7 @@ use crate::commands::accounts::{self, AccountRef};
 use crate::commands::{activity, documents, holdings, lots, networth, positions, trading, Ctx};
 use crate::config::Config;
 use crate::parse;
+use crate::store::Store;
 
 pub const PORTFOLIO_TOOL: &str = "m1_portfolio";
 pub const ACTIVITY_TOOL: &str = "m1_activity";
@@ -53,15 +57,15 @@ const QUEUE_WAIT: Duration = Duration::from_secs(45);
 /// What a sign-in failure asks of the user. M1's password login is closed
 /// (an HTTP 403 since 2026-10-27), so the standard `m1f auth login` remedy
 /// would send them to a dead end.
-const SIGN_IN: &str = "Ask the user to run `m1f auth login --browser --overwrite` in a terminal, \
-                       then call the tool again. Tools never sign in or create credentials \
+const SIGN_IN: &str = "Ask the user to run `m1f auth login --browser --overwrite --profile \
+                       <NAME>` in a terminal, then call the tool again. Tools never sign in or create credentials \
                        themselves";
 
 /// The fix for an answer shaped like a block at the edge, where a new sign-in comes last
 /// ([`crate::client::edge_block_advice`]).
 const AFTER_A_BLOCK: &str = "Wait or try another network, then call the tool again once. Only if \
                              it still fails after that, ask the user to run `m1f auth login \
-                             --browser --overwrite` in a terminal. Tools never sign in or create \
+                             --browser --overwrite --profile <NAME>` in a terminal. Tools never sign in or create \
                              credentials themselves";
 
 /// Where the tools get M1's data: the live GraphQL API, or fixtures.
@@ -71,6 +75,11 @@ pub trait Source {
     /// wait in the queue has to be spent once to leave room to answer inside the call's limit.
     fn turn(&self) -> Result<Option<MutexGuard<'_, ()>>, CliError> {
         Ok(None)
+    }
+    /// The name the server's profile has now, for the commands an error names; `None`
+    /// leaves `<NAME>` in them.
+    fn profile(&self) -> Option<String> {
+        None
     }
     /// Every account node on the login (`viewer.accounts`).
     async fn accounts(&self) -> Result<Vec<Value>, CliError>;
@@ -96,16 +105,19 @@ pub trait Source {
     async fn trading(&self, account_id: &str) -> Result<Value, CliError>;
 }
 
-/// The live API, through the same [`Ctx`] the commands use.
+/// The live API, through the same [`Ctx`] the commands use, for the profile the
+/// server was started with.
 pub struct LiveSource {
     common: CommonArgs,
-    cfg: Config,
-    creds: CredentialStore,
+    config: ConfigStore,
+    pinned: Pinned,
+    /// Opened at the first call, and kept: one vault, whose key is read once.
+    store: OnceLock<Store>,
     one_at_a_time: Mutex<()>,
 }
 
 impl LiveSource {
-    pub fn new(common: &CommonArgs, cfg: Config, creds: CredentialStore) -> Self {
+    pub fn new(common: &CommonArgs, config: ConfigStore, pinned: Pinned) -> Self {
         Self {
             // Quiet: stdout is the protocol, and the commands' stderr notes
             // ("access token expired — refreshing") are for a person.
@@ -114,22 +126,37 @@ impl LiveSource {
                 quiet: true,
                 ..common.clone()
             },
-            cfg,
-            creds,
+            config,
+            pinned,
+            store: OnceLock::new(),
             one_at_a_time: Mutex::new(()),
         }
     }
 
-    /// Run `f` with a context. A lapsed access token is refreshed inside `Ctx::read`, under a
-    /// lock that also holds off every other `m1f` process, because the refresh rotates the stored
+    /// Run `f` with a context for the pinned profile, as it is in the config now. A
+    /// lapsed access token is refreshed inside `Ctx::read`, under a lock that also
+    /// holds off every other `m1f` process, because the refresh rotates the stored
     /// refresh token and Auth0 can revoke the whole session when one is reused.
     fn with_ctx<T>(&self, f: impl FnOnce(&Ctx) -> Result<T, CliError>) -> Result<T, CliError> {
+        let cfg: Config = self.config.load()?;
+        let profile = self.pinned.now(&cfg.profiles, crate::BIN)?;
+        let store = match self.store.get() {
+            Some(store) => store,
+            None => {
+                let opened = Store::open()?;
+                self.store.get_or_init(|| opened)
+            }
+        };
+        let name = profile.name().clone();
         f(&Ctx {
             common: &self.common,
-            cfg: &self.cfg,
-            creds: &self.creds,
+            cfg: &cfg,
+            config: &self.config,
+            store,
+            profile,
             account_override: None,
         })
+        .map_err(|e| crate::named(e, &name))
     }
 }
 
@@ -150,6 +177,11 @@ fn turn_within(lock: &Mutex<()>, wait: Duration) -> Result<MutexGuard<'_, ()>, C
 impl Source for LiveSource {
     fn turn(&self) -> Result<Option<MutexGuard<'_, ()>>, CliError> {
         turn_within(&self.one_at_a_time, QUEUE_WAIT).map(Some)
+    }
+
+    fn profile(&self) -> Option<String> {
+        let cfg: Config = self.config.load().ok()?;
+        self.pinned.name(&cfg.profiles)
     }
 
     async fn accounts(&self) -> Result<Vec<Value>, CliError> {
@@ -217,20 +249,31 @@ impl<S: Source> M1Tools<S> {
         Self { source }
     }
 
+    /// [`tool_err_for`] this server's profile.
+    fn err(&self, e: CliError) -> ToolError {
+        tool_err_for(e, self.source.profile().as_deref())
+    }
+
     #[cfg(test)]
     pub fn source(&self) -> &S {
         &self.source
     }
 }
 
-/// A provider failure as a tool error; a sign-in failure names the browser
-/// login.
+/// A failure that names no profile as a tool error.
 fn tool_err(e: CliError) -> ToolError {
+    tool_err_for(e, None)
+}
+
+/// A provider failure as a tool error; a sign-in failure names the browser
+/// login, for the server's profile where its name is known (`profile`).
+fn tool_err_for(e: CliError, profile: Option<&str>) -> ToolError {
+    let fill = |fix: &str| fix.replace("<NAME>", profile.unwrap_or("<NAME>"));
     match e {
         CliError::Upstream(m) if m.contains(crate::client::SIGN_IN_MAY_NOT_HELP) => {
-            ToolError::upstream(m).with_fix(AFTER_A_BLOCK)
+            ToolError::upstream(m).with_fix(fill(AFTER_A_BLOCK))
         }
-        CliError::Auth(m) => ToolError::auth(m).with_fix(SIGN_IN),
+        CliError::Auth(m) => ToolError::auth(m).with_fix(fill(SIGN_IN)),
         other => other.into(),
     }
 }
@@ -527,7 +570,8 @@ pub struct TradingOut {
 const TRADING_HINT: &str = "Estimated rows are cut where an account's estimated.truncated is \
                             true; everything else is whole. `account` narrows to one account, \
                             which leaves it more rows. For every row, the user runs `m1f accounts \
-                            list` for its id, then `m1f trading --json -a <id>` in a terminal.";
+                            list --profile <NAME>` for its id, then `m1f trading --json -a <id> \
+                            --profile <NAME>` in a terminal.";
 
 // ---- the toolset ------------------------------------------------------------
 
@@ -543,10 +587,22 @@ const LIST_ARGS: [(&str, &str); 3] = [
     ),
 ];
 
+/// Also takes `warnings` out of each output schema. pk-cli-mcp v0.34.0 declares it on every
+/// page, for the data-integrity notes a CLI list carries; no tool here records one
+/// (`Page::warn`), so it would only spend some 150 characters of the shared budget per list
+/// tool. A tool that starts to warn declares it again.
 fn short_list_args(mut tool: ToolDef) -> ToolDef {
     for (arg, description) in LIST_ARGS {
         if let Some(schema) = tool.input_schema["properties"].get_mut(arg) {
             schema["description"] = Value::from(description);
+        }
+    }
+    if let Some(Value::Object(out)) = tool.output_schema.as_mut() {
+        if let Some(Value::Object(props)) = out.get_mut("properties") {
+            props.remove("warnings");
+        }
+        if let Some(Value::Object(defs)) = out.get_mut("$defs") {
+            defs.remove("ListWarning");
         }
     }
     tool
@@ -554,12 +610,18 @@ fn short_list_args(mut tool: ToolDef) -> ToolDef {
 
 impl<S: Source> Toolset for M1Tools<S> {
     fn server(&self) -> Server {
-        Server::new("m1f", env!("CARGO_PKG_VERSION"), "M1", "m1").instructions(
+        Server::new("m1f", env!("CARGO_PKG_VERSION"), "M1", "m1")
+            .with_profiles()
+            .instructions(
             "M1 access here is read-only: no tool can trade, transfer or change anything. M1 \
              sign-in is through a browser: the command to ask for is `m1f auth login \
-             --browser`, with `--overwrite` if a session is already stored. Amounts are USD \
+             --browser --profile <NAME>`, with `--overwrite` if a session is already stored. Amounts are USD \
              decimal strings; keep every digit when adding them.",
         )
+    }
+
+    fn profile(&self) -> Option<String> {
+        self.source.profile()
     }
 
     fn tools(&self) -> Vec<ToolDef> {
@@ -635,17 +697,22 @@ impl<S: Source> M1Tools<S> {
         let page = PageRequest::new(&args.list, &PortfolioFilter { account, symbol })?;
         let detailed = args.list.format().is_detailed();
 
-        let _turn = self.source.turn().map_err(tool_err)?;
-        let nodes = self.source.accounts().await.map_err(tool_err)?;
+        let _turn = self.source.turn().map_err(|e| self.err(e))?;
+        let nodes = self.source.accounts().await.map_err(|e| self.err(e))?;
         let all = account_refs(&nodes)?;
         let scope = pick(&all, account)?;
-        let balances = self.source.balances().await.map_err(tool_err)?;
-        let built = networth::networth_dto(&balances, &nodes).map_err(tool_err)?;
+        let balances = self.source.balances().await.map_err(|e| self.err(e))?;
+        let built = networth::networth_dto(&balances, &nodes).map_err(|e| self.err(e))?;
 
         let mut matched = Vec::new();
         for acct in scope {
-            for node in self.source.holdings(&acct.id).await.map_err(tool_err)? {
-                let row = positions::position_row(&node).map_err(tool_err)?;
+            for node in self
+                .source
+                .holdings(&acct.id)
+                .await
+                .map_err(|e| self.err(e))?
+            {
+                let row = positions::position_row(&node).map_err(|e| self.err(e))?;
                 if symbol.is_some_and(|s| {
                     !text(&row, "symbol").is_some_and(|x| x.eq_ignore_ascii_case(s))
                 }) {
@@ -681,8 +748,8 @@ impl<S: Source> M1Tools<S> {
         )?;
         let detailed = args.list.format().is_detailed();
 
-        let _turn = self.source.turn().map_err(tool_err)?;
-        let nodes = self.source.accounts().await.map_err(tool_err)?;
+        let _turn = self.source.turn().map_err(|e| self.err(e))?;
+        let nodes = self.source.accounts().await.map_err(|e| self.err(e))?;
         let all = account_refs(&nodes)?;
         let mut complete = true;
         let mut matched: Vec<(PositionKey, ActivityItem)> = Vec::new();
@@ -691,7 +758,7 @@ impl<S: Source> M1Tools<S> {
                 .source
                 .activity(&acct.id, &since)
                 .await
-                .map_err(tool_err)?;
+                .map_err(|e| self.err(e))?;
             complete &= !capped;
             for row in rows {
                 let date = text(&row, "date");
@@ -750,12 +817,12 @@ impl<S: Source> M1Tools<S> {
             },
         )?;
         let detailed = args.list.format().is_detailed();
-        let _turn = self.source.turn().map_err(tool_err)?;
+        let _turn = self.source.turn().map_err(|e| self.err(e))?;
         let docs = self
             .source
             .documents(&types, since.as_deref(), until.as_deref())
             .await
-            .map_err(tool_err)?;
+            .map_err(|e| self.err(e))?;
         let matched = docs
             .into_iter()
             .map(|d| {
@@ -792,8 +859,8 @@ impl<S: Source> M1Tools<S> {
         )?;
         let detailed = args.list.format().is_detailed();
 
-        let _turn = self.source.turn().map_err(tool_err)?;
-        let nodes = self.source.accounts().await.map_err(tool_err)?;
+        let _turn = self.source.turn().map_err(|e| self.err(e))?;
+        let nodes = self.source.accounts().await.map_err(|e| self.err(e))?;
         let all = account_refs(&nodes)?;
         // A sale inside an IRA is not a taxable event; those lots come only
         // when the call names the account.
@@ -810,7 +877,11 @@ impl<S: Source> M1Tools<S> {
         let mut sums = Sums::default();
         let mut matched: Vec<(PositionKey, LotItem)> = Vec::new();
         for acct in scope {
-            let (rows, capped) = self.source.closed_lots(&acct.id).await.map_err(tool_err)?;
+            let (rows, capped) = self
+                .source
+                .closed_lots(&acct.id)
+                .await
+                .map_err(|e| self.err(e))?;
             complete &= !capped;
             for row in rows {
                 if !matches_text(&row, "symbol", symbol) {
@@ -856,12 +927,16 @@ impl<S: Source> M1Tools<S> {
     async fn trading(&self, args: TradingArgs) -> Result<ToolOutput, ToolError> {
         let account = non_empty(args.account.as_deref());
 
-        let _turn = self.source.turn().map_err(tool_err)?;
-        let nodes = self.source.accounts().await.map_err(tool_err)?;
+        let _turn = self.source.turn().map_err(|e| self.err(e))?;
+        let nodes = self.source.accounts().await.map_err(|e| self.err(e))?;
         let all = account_refs(&nodes)?;
         let mut entries = Vec::new();
         for acct in pick(&all, account)? {
-            let node = self.source.trading(&acct.id).await.map_err(tool_err)?;
+            let node = self
+                .source
+                .trading(&acct.id)
+                .await
+                .map_err(|e| self.err(e))?;
             entries.push(trading_entry(acct, &node)?);
         }
         cap_estimates(&mut entries, SIZE_BUDGET - ENVELOPE_RESERVE);
