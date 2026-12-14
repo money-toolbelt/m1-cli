@@ -6,20 +6,51 @@
 //! exercise argument validation, help rendering, and the error contract, all of
 //! which must happen *before* the CLI reaches for a credential.
 
+use std::path::Path;
+use std::sync::OnceLock;
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 
-fn m1f() -> Command {
+/// A home of the test's own, with a config that has one profile, `home`, and the
+/// tests' keychain in files under it (`M1F_TEST_KEYS`), so no test reads the
+/// owner's config, keychain or browser profile.
+fn sandbox() -> &'static Path {
+    static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
+    HOME.get_or_init(|| {
+        let home = tempfile::tempdir().expect("temp dir");
+        with_profile_home(home.path());
+        home
+    })
+    .path()
+}
+
+fn with_profile_home(home: &Path) {
+    let dir = home.join(".config").join("m1f");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), r#"{"profiles":{"home":{}}}"#).unwrap();
+}
+
+fn m1f_in(home: &Path) -> Command {
     let mut c = Command::cargo_bin("m1f").expect("binary builds");
-    // Don't let a developer's real environment leak into a test run, and no test
-    // touches the real server's token-refresh lock.
-    let home = std::env::temp_dir().join(format!("m1f-test-home-{}", std::process::id()));
-    std::fs::create_dir_all(&home).expect("temp dir");
     c.env_remove("M1F_ACCOUNT")
-        .env_remove("M1F_BASE_URL")
+        .env_remove("M1F_TEST_PORTAL")
         .env_remove("NO_COLOR")
-        .env("HOME", &home)
-        .env("USERPROFILE", &home);
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("M1F_TEST_KEYS", "1");
+    c
+}
+
+fn m1f() -> Command {
+    m1f_in(sandbox())
+}
+
+/// `m1f … --profile home`, for an account command.
+fn as_home() -> Command {
+    let mut c = m1f();
+    c.args(["--profile", "home"]);
     c
 }
 
@@ -60,6 +91,15 @@ fn every_subcommand_help_renders() {
         vec!["auth", "status"],
         vec!["auth", "logout"],
         vec!["auth", "set-credential"],
+        vec!["auth", "key"],
+        vec!["auth", "reset"],
+        vec!["profiles"],
+        vec!["profiles", "list"],
+        vec!["profiles", "add"],
+        vec!["profiles", "rename"],
+        vec!["profiles", "remove"],
+        vec!["profiles", "adopt"],
+        vec!["profiles", "leftovers"],
         vec!["config"],
         vec!["accounts"],
         vec!["accounts", "list"],
@@ -141,7 +181,10 @@ fn info_emits_cli_info_v1() {
     // browser session, captured through a sign-in window, is the login an
     // agent should point the owner at (cli-common DESIGN.md §2.2).
     assert_eq!(v["auth"]["method"], "browser-session");
-    assert_eq!(v["auth"]["login_hint"], "m1f auth login --browser");
+    assert_eq!(
+        v["auth"]["login_hint"],
+        "m1f auth login --browser --profile <NAME>"
+    );
     let caps: Vec<&str> = v["capabilities"]
         .as_array()
         .unwrap()
@@ -149,6 +192,7 @@ fn info_emits_cli_info_v1() {
         .map(|c| c.as_str().unwrap())
         .collect();
     for expected in [
+        "profiles",
         "accounts",
         "holdings",
         "positions",
@@ -204,7 +248,7 @@ fn no_color_in_the_environment_never_fails_a_command() {
 /// which is exactly why this test can run offline at all.
 #[test]
 fn api_query_refuses_a_mutation_before_touching_credentials() {
-    m1f()
+    as_home()
         .args(["api", "query", "mutation Sell { sellAll { ok } }"])
         .assert()
         .code(2)
@@ -213,7 +257,7 @@ fn api_query_refuses_a_mutation_before_touching_credentials() {
 
 #[test]
 fn api_query_refuses_a_subscription() {
-    m1f()
+    as_home()
         .args(["api", "query", "subscription S { ticks { price } }"])
         .assert()
         .code(2)
@@ -222,7 +266,7 @@ fn api_query_refuses_a_subscription() {
 
 #[test]
 fn api_query_rejects_bad_variables_before_the_network() {
-    m1f()
+    as_home()
         .args(["api", "query", "{ viewer { id } }", "--variables", "[1,2]"])
         .assert()
         .code(2)
@@ -231,7 +275,7 @@ fn api_query_rejects_bad_variables_before_the_network() {
 
 #[test]
 fn api_query_json_error_dto_is_a_single_document() {
-    let out = m1f()
+    let out = as_home()
         .args(["--json", "api", "query", "mutation M { x }"])
         .output()
         .expect("runs");
@@ -255,7 +299,7 @@ fn bad_date_flags_fail_before_the_keychain() {
         ["lots", "list"],
         ["dividends", "list"],
     ] {
-        m1f()
+        as_home()
             .args(cmd)
             .args(["--since", "not-a-date"])
             .assert()
@@ -268,7 +312,7 @@ fn bad_date_flags_fail_before_the_keychain() {
 #[test]
 fn positions_list_refuses_a_date_window() {
     for flag in ["--since", "--until"] {
-        m1f()
+        as_home()
             .args(["positions", "list", flag, "2026-01-01"])
             .assert()
             .code(2);
@@ -279,7 +323,7 @@ fn positions_list_refuses_a_date_window() {
 /// keychain or network.
 #[test]
 fn lots_open_and_closed_conflict() {
-    m1f()
+    as_home()
         .args(["lots", "list", "--open", "--closed"])
         .assert()
         .code(2);
@@ -288,7 +332,7 @@ fn lots_open_and_closed_conflict() {
 /// `documents list --type` validates the enum spelling before any request.
 #[test]
 fn documents_list_rejects_an_unknown_type() {
-    m1f()
+    as_home()
         .args(["documents", "list", "--type", "nope"])
         .assert()
         .code(2);
@@ -296,7 +340,7 @@ fn documents_list_rejects_an_unknown_type() {
 
 #[test]
 fn inverted_date_range_is_a_usage_error() {
-    m1f()
+    as_home()
         .args([
             "activity",
             "list",
@@ -311,7 +355,7 @@ fn inverted_date_range_is_a_usage_error() {
 
 #[test]
 fn documents_download_needs_an_id_or_all() {
-    m1f()
+    as_home()
         .args(["documents", "download"])
         .assert()
         .code(2)
@@ -320,7 +364,7 @@ fn documents_download_needs_an_id_or_all() {
 
 #[test]
 fn documents_download_all_refuses_stdout() {
-    m1f()
+    as_home()
         .args(["documents", "download", "--all", "-o", "-"])
         .assert()
         .code(2)
@@ -351,11 +395,13 @@ fn config_path_needs_no_credentials() {
 /// keychain or network.
 #[test]
 fn a_browser_session_login_needs_an_explicit_source() {
-    m1f()
+    as_home()
         .args(["auth", "login", "--browser-session"])
         .assert()
         .code(2)
-        .stderr(predicate::str::contains("`m1f auth login --browser`"))
+        .stderr(predicate::str::contains(
+            "`m1f auth login --browser --profile home`",
+        ))
         .stderr(predicate::str::contains("pbpaste"));
 }
 
@@ -371,7 +417,7 @@ fn a_browser_login_refuses_other_sources_and_the_password_flags() {
         &["--code", "000000"],
     ] {
         for lead in [&["--browser"][..], &["--browser", "--browser-session"]] {
-            m1f()
+            as_home()
                 .args(["auth", "login"])
                 .args(lead)
                 .args(extra)
@@ -385,29 +431,30 @@ fn a_browser_login_refuses_other_sources_and_the_password_flags() {
 }
 
 /// A config that cannot be parsed stops only what reads it. The read fails before
-/// the keychain, and HOME and the keychain service point at nothing in case that
-/// changes.
+/// the keychain, which is the tests' files in case that changes.
 #[test]
 fn a_broken_config_stops_only_the_commands_that_read_it() {
     let home = tempfile::tempdir().unwrap();
     let config = home.path().join("config.json");
     std::fs::write(&config, "not json").unwrap();
-    m1f()
-        .env("HOME", home.path())
+    m1f_in(home.path())
         .arg("--config")
         .arg(&config)
         .args(["config", "path"])
         .assert()
         .success();
-    m1f()
-        .env("HOME", home.path())
-        .env("M1F_KEYCHAIN_SERVICE", "m1f-test-empty-service")
-        .arg("--config")
-        .arg(&config)
-        .args(["auth", "status"])
-        .assert()
-        .code(1)
-        .stderr(predicate::str::contains("parsing"));
+    for args in [
+        &["auth", "status", "--profile", "home"][..],
+        &["auth", "logout", "--profile", "home"],
+    ] {
+        m1f_in(home.path())
+            .arg("--config")
+            .arg(&config)
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("parsing"));
+    }
 }
 
 /// `--fresh-profile` picks the profile of a browser sign-in, so it means nothing
@@ -424,7 +471,7 @@ fn fresh_profile_needs_the_browser_flag() {
         &["--username", "owner@example.invalid"],
         &["--code", "000000"],
     ] {
-        m1f()
+        as_home()
             .args(["auth", "login", "--fresh-profile"])
             .args(extra)
             .env("M1F_TEST_SESSION", "{}")
@@ -447,7 +494,7 @@ fn the_help_says_what_happens_to_the_kept_profile() {
         help.lines().any(|l| l.trim() == "--fresh-profile"),
         "no --fresh-profile option in:\n{help}"
     );
-    for needle in ["keeps between sign-ins", "m1f auth logout"] {
+    for needle in ["between sign-ins", "m1f auth logout --profile <NAME>"] {
         assert!(help.contains(needle), "missing {needle:?} in:\n{help}");
     }
     let logout = m1f()
@@ -471,7 +518,7 @@ fn the_help_says_what_happens_to_the_kept_profile() {
         .expect("a logout row");
     assert!(
         row.trim_end()
-            .ends_with("Clear the session and remove the kept browser profile"),
+            .ends_with("Clear the profile's session and remove its kept browser profile"),
         "{row}"
     );
     assert!(!help.contains("first failure's code"), "{help}");
@@ -505,7 +552,7 @@ fn login_help_leads_with_the_browser_route() {
         "no --browser option in:\n{help}"
     );
     for needle in [
-        "m1f auth login --browser\n",
+        "m1f auth login --browser --profile <NAME>\n",
         "https://dashboard.m1.com",
         "closes the tab",
         "M1F_CHROME",
@@ -514,7 +561,9 @@ fn login_help_leads_with_the_browser_route() {
     ] {
         assert!(help.contains(needle), "missing {needle:?} in:\n{help}");
     }
-    let browser = help.find("m1f auth login --browser\n").unwrap();
+    let browser = help
+        .find("m1f auth login --browser --profile <NAME>\n")
+        .unwrap();
     let devtools = help.find("pbpaste").unwrap();
     assert!(browser < devtools, "--browser must come first:\n{help}");
     // The short help names the flag too.
@@ -533,7 +582,7 @@ fn login_help_leads_with_the_browser_route() {
 #[test]
 fn a_mis_copied_browser_session_fails_before_the_keychain() {
     for junk in ["", "two words", "{not json", r#"{"theme":"dark"}"#] {
-        m1f()
+        as_home()
             .args(["auth", "login", "--browser-session", "--stdin"])
             .write_stdin(junk)
             .assert()
@@ -546,12 +595,12 @@ fn a_mis_copied_browser_session_fails_before_the_keychain() {
 #[test]
 fn a_mis_copied_browser_session_does_not_wait_on_a_busy_lock() {
     let home = tempfile::tempdir().unwrap();
+    with_profile_home(home.path());
     pk_cli_auth::refresh_lock::RefreshLock::at(home.path().join(".config/m1f/token-refresh.lock"))
         .hold(|| {
-            m1f()
-                .env("HOME", home.path())
-                .env("USERPROFILE", home.path())
+            m1f_in(home.path())
                 .args(["auth", "login", "--browser-session", "--stdin"])
+                .args(["--profile", "home"])
                 .write_stdin("{not json")
                 .assert()
                 .code(2);
@@ -565,7 +614,7 @@ fn a_mis_copied_browser_session_does_not_wait_on_a_busy_lock() {
 #[test]
 fn a_browser_session_login_refuses_the_password_flags() {
     for extra in [["--code", "123456"], ["--username", "x@example.invalid"]] {
-        m1f()
+        as_home()
             .args(["auth", "login", "--browser-session", "--stdin"])
             .args(extra)
             .assert()
@@ -585,7 +634,7 @@ fn login_help_carries_the_devtools_capture_steps() {
         "--browser-session",
         "@@auth0spajs@@::",
         "lens.m1finance.com",
-        "pbpaste | m1f auth login --browser-session --stdin",
+        "pbpaste | m1f auth login --browser-session --stdin --profile <NAME>",
         "private",
     ] {
         assert!(help.contains(needle), "missing {needle:?} in:\n{help}");

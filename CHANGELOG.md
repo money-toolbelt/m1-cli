@@ -1,5 +1,79 @@
 # Changelog
 
+## v0.8.0 — unreleased
+
+**Breaking**
+
+- **Every command that touches an M1 login needs `--profile <NAME>`**: the `auth`
+  commands but `auth reset`, every read, `api`, and `config set|unset
+  username|account`. There is no default, no variable and no config value that picks
+  one, also with one profile. Without it a command is exit 2, `error.reason`
+  `profile_required`, and lists the names. `info`, `status`, `completions`,
+  `self-update`, `config path|show`, `config set|unset base_url|auto_login`,
+  `profiles …`, `auth reset` and `mcp --list-tools` need none.
+- **Run `m1f profiles adopt <NAME>` once**, then `m1f auth key --profile <NAME>` at the
+  screen. It names the session, the username, the default account and the browser
+  profile from before profiles; none of them moves. Until then an account command says
+  to adopt. Callers must pass `--profile` before 0.8.0 is installed: see "Upgrading" in
+  the README.
+- `m1f mcp` acts for the profile given with `--profile` at the start, followed through
+  a rename; without one, `tools/list` works and every call says to name one. The Claude
+  Desktop extension has a required **m1f profile** setting, passed as `--profile`.
+- `M1F_ACCOUNT` is not read: `-a/--account`, else the profile's `account`
+  (`m1f config set account <ID> --profile <NAME>`).
+- `auth logout --forget` keeps the config file, which holds the profiles, and the
+  `mcp --http` connector token, which every profile's server shares. It clears the
+  profile's username and default account, and the vault's key once no entry is left.
+  `m1f mcp --new-token --overwrite` replaces the connector token.
+- `auth logout` needs a config it can parse, to find the profile.
+- `M1F_KEYCHAIN_SERVICE` and `M1F_BASE_URL` are gone. The tests' keychain in files
+  (`M1F_TEST_KEYS`) and their host (`M1F_TEST_PORTAL`) are only in a build with the
+  cargo feature `test-keys`; `make smoke` and the release job stop if a shipped binary
+  holds either name.
+
+**New**
+
+- Several M1 logins side by side: `m1f profiles list|add|rename|remove|adopt|leftovers`.
+  A new profile's session is in an encrypted vault (`~/.config/m1f/vault`) under one
+  keychain item, `vault-key`, and its browser profile is its own.
+- `auth key` reads every keychain item the profile's commands can need, so each dialog
+  of a new build is answered at once. `auth reset` removes every entry of the vault and
+  its key, for a key that is lost; the adopted profile's session is not in the vault
+  and stays.
+- A keychain read without a terminal ends after 60 seconds with exit 3 (`key_not_read`)
+  where it waited for ever. Do not run the command again at once, since each run raises
+  another dialog. `M1F_KEYCHAIN_WAIT` sets another wait in seconds, `0` for none.
+- A renewal stops (exit 3, `account_mismatch`) when the profile was signed in to another
+  M1 login while the command ran, and sends nothing for it.
+- A sign-in stores nothing for a profile removed while it ran, and a `--browser`
+  sign-in forgets the browser profile it made for one.
+- cli-common v0.57.0, up from v0.27.0. The MCP output schemas leave out the page
+  `warnings` v0.34.0 declares, which no tool records, to stay inside the 8,000
+  characters the definitions share.
+
+**Rolling back to 0.7.0**
+
+0.7.0 reads the adopted profile's session (the keychain items `tokens` and
+`pending-challenge`), its browser profile and the top-level `username` and `account`,
+where they always were, and renews that session in place. It does not see profiles
+added on 0.8.0. It refuses a config in which 0.8.0 recorded a storage name (after
+`profiles add`, `adopt` or `rename`), and drops `profiles` when it writes one. So save
+the current config, then put back `config.json.before-storage-names`, the file as it
+was before the first of those: the README's "Rolling back to 0.7.0" has the block,
+safe to run twice. Without that copy, 0.8.0 recorded no storage name and 0.7.0 reads
+the config as it is. A launchd agent that passes `--profile` loses the argument for
+0.7.0. If another M1 login signed in meanwhile, run `m1f accounts list` first and sign
+in again when the login changed.
+
+**Way back**
+
+Install 0.8.0 and put the saved file back with the README's "Way back to 0.8.0" block,
+which also keeps 0.7.0's last file as the copy for a later rollback. What 0.7.0 changed
+in the config is not in the restored file; run `m1f auth status --profile <NAME>`
+first. To leave 0.8.0 for good, `m1f profiles remove` each profile added on it (not the
+adopted one), then install 0.7.0 and delete `config.json.profiles` and
+`config.json.before-storage-names`.
+
 ## v0.7.0 — 2026-11-04
 
 Adds `m1f trading` and the `m1_trading` tool. Both are verified against M1's schema and have not

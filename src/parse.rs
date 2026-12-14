@@ -38,7 +38,8 @@ pub fn at<'a>(data: &'a Value, path: &[&str]) -> Result<&'a Value, CliError> {
 pub fn require_node(data: &Value) -> Result<(), CliError> {
     match data.get("node") {
         Some(Value::Null) => Err(CliError::NotFound(
-            "no account with that id on this login — check `m1f accounts list`".into(),
+            "no account with that id on this login — check `m1f accounts list --profile <NAME>`"
+                .into(),
         )),
         _ => Ok(()),
     }

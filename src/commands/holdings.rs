@@ -10,7 +10,7 @@ pub fn list(ctx: &Ctx, range: &RangeArgs) -> Result<(), CliError> {
     range.validate()?;
 
     let rows = collect(
-        ctx.selected_account(),
+        ctx.selected_account()?,
         || accounts::scope(ctx, None),
         |account| fetch_nodes(ctx, account),
     )?;
@@ -38,7 +38,7 @@ pub fn list(ctx: &Ctx, range: &RangeArgs) -> Result<(), CliError> {
 
 /// The holdings rows for a selection.
 ///
-/// A selected account (flag, env, or config — see `Ctx::selected_account`)
+/// A selected account (flag, or the profile's default — see `Ctx::selected_account`)
 /// reads that one account, unstamped, as before. With nothing selected the
 /// read spans every account on the login and stamps each row with its
 /// account: live on 2026-09-23 the bare `holdings list` was a usage error,

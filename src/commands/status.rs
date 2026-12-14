@@ -5,17 +5,19 @@
 //! `auth login`. The query is unauthenticated by design, so it touches neither
 //! the keychain nor a stored token.
 
-use pk_cli_core::{output, CliError};
+use pk_cli_core::{output, CliError, CommonArgs};
 use serde_json::{json, Value};
 
-use super::{emit, Ctx};
+use crate::client::M1Client;
+use crate::config::Config;
 use crate::{graphql, parse};
 
-pub fn show(ctx: &Ctx) -> Result<(), CliError> {
-    let client = ctx.anonymous()?;
+/// Touches no account, so it takes no `--profile`.
+pub fn show(common: &CommonArgs, cfg: &Config) -> Result<(), CliError> {
+    let client = M1Client::anonymous(&cfg.base_url(), common.verbose)?;
     let data = client.execute(graphql::SYSTEM_STATUS, json!({}), Some("SystemStatus"))?;
     let dto = status_dto(parse::at(&data, &["system"])?)?;
-    emit(ctx, "system-status", dto, output::render);
+    output::emit(common.json, "system-status", dto, output::render);
     Ok(())
 }
 

@@ -113,7 +113,7 @@ impl TokenBundle {
         if self.auth0.is_some() {
             crate::auth0::RELOGIN
         } else {
-            "m1f auth login"
+            "m1f auth login --profile <NAME>"
         }
     }
 }
@@ -349,7 +349,7 @@ impl M1Client {
         if !status.is_success() {
             return Err(match status.as_u16() {
                 401 | 403 => CliError::Auth(format!(
-                    "M1 rejected the request (HTTP {status}) — try `m1f auth login`"
+                    "M1 rejected the request (HTTP {status}) — try `m1f auth login --browser --profile <NAME>`"
                 )),
                 _ => unavailable(status),
             });
@@ -393,7 +393,7 @@ impl M1Client {
             return Err(match status.as_u16() {
                 401 | 403 => CliError::Auth(format!(
                     "M1 refused the document download (HTTP {status}) — the link may have \
-                     expired; re-run `m1f documents list` for a fresh one"
+                     expired; re-run `m1f documents list --profile <NAME>` for a fresh one"
                 )),
                 404 => CliError::NotFound("document not available at that URL".into()),
                 _ => CliError::Upstream(format!("downloading the document: HTTP {status}")),
@@ -761,7 +761,9 @@ pub fn classify_errors(errors: &[Value]) -> CliError {
         .iter()
         .any(|e| e.get("isAuthError").and_then(Value::as_bool) == Some(true))
     {
-        return CliError::Auth(format!("{message} — try `m1f auth login`"));
+        return CliError::Auth(format!(
+            "{message} — try `m1f auth login --browser --profile <NAME>`"
+        ));
     }
     if has("UNAUTHENTICATED")
         || has("UNAUTHORIZED")
@@ -769,7 +771,9 @@ pub fn classify_errors(errors: &[Value]) -> CliError {
         || has("TOKEN_EXPIRED")
         || has("INVALID_TOKEN")
     {
-        return CliError::Auth(format!("{message} — try `m1f auth login`"));
+        return CliError::Auth(format!(
+            "{message} — try `m1f auth login --browser --profile <NAME>`"
+        ));
     }
     if has("RATE_LIMIT") || has("TOO_MANY_REQUESTS") {
         return CliError::Upstream(format!("rate limited by M1: {message}"));
@@ -792,7 +796,9 @@ pub fn classify_errors(errors: &[Value]) -> CliError {
         || lower.contains("expired token")
         || lower.contains("session expired")
     {
-        return CliError::Auth(format!("{message} — try `m1f auth login`"));
+        return CliError::Auth(format!(
+            "{message} — try `m1f auth login --browser --profile <NAME>`"
+        ));
     }
     if lower.contains("rate limit") {
         return CliError::Upstream(format!("rate limited by M1: {message}"));
@@ -1106,7 +1112,9 @@ pub(crate) mod tests {
             assert!(text.contains(&edge_block_advice()), "{status}: {text}");
             assert!(!text.contains("sign in again"), "{status}: {text}");
             let wait = text.find("wait or try another network").unwrap();
-            let login = text.find("`m1f auth login --browser --overwrite`").unwrap();
+            let login = text
+                .find("`m1f auth login --browser --overwrite --profile <NAME>`")
+                .unwrap();
             assert!(wait < login, "{status}: {text}");
         }
         for body in [PAGE, "", "Unauthorized"] {
@@ -1114,7 +1122,9 @@ pub(crate) mod tests {
             assert_eq!(refused.exit_code(), 3, "{refused}");
             let text = refused.to_string();
             assert!(
-                text.contains("sign in again with `m1f auth login --browser --overwrite`"),
+                text.contains(
+                    "sign in again with `m1f auth login --browser --overwrite --profile <NAME>`"
+                ),
                 "{text}"
             );
             assert!(!text.contains(SIGN_IN_MAY_NOT_HELP), "{text}");
@@ -1127,14 +1137,17 @@ pub(crate) mod tests {
         assert_eq!(read.exit_code(), 5);
         assert!(
             read.to_string()
-                .contains("`m1f auth login --browser --overwrite`"),
+                .contains("`m1f auth login --browser --overwrite --profile <NAME>`"),
             "{read}"
         );
         let login = legacy_login_blocked(reqwest::StatusCode::FORBIDDEN);
         assert_eq!(login.exit_code(), 3);
         let msg = login.to_string();
         assert!(msg.contains("403"), "{msg}");
-        assert!(msg.contains("`m1f auth login --browser`"), "{msg}");
+        assert!(
+            msg.contains("`m1f auth login --browser --profile <NAME>`"),
+            "{msg}"
+        );
         assert!(msg.contains("nothing was stored"), "{msg}");
     }
 
@@ -1143,14 +1156,17 @@ pub(crate) mod tests {
         let legacy: TokenBundle =
             serde_json::from_str(r#"{"access_token":"a","refresh_token":"r"}"#).unwrap();
         assert!(legacy.auth0.is_none());
-        assert_eq!(legacy.login_hint(), "m1f auth login");
+        assert_eq!(legacy.login_hint(), "m1f auth login --profile <NAME>");
         let stored = serde_json::to_string(&legacy).unwrap();
         assert!(!stored.contains("auth0"), "{stored}");
         let browser = TokenBundle {
             auth0: Some(crate::auth0::Auth0Grant::default()),
             ..legacy
         };
-        assert_eq!(browser.login_hint(), "m1f auth login --browser --overwrite");
+        assert_eq!(
+            browser.login_hint(),
+            "m1f auth login --browser --overwrite --profile <NAME>"
+        );
         let round: TokenBundle =
             serde_json::from_str(&serde_json::to_string(&browser).unwrap()).unwrap();
         assert_eq!(round.auth0, browser.auth0);

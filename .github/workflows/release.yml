@@ -113,6 +113,51 @@ jobs:
             mkdir -p "bin/$t"
             cp "target/$t/release/$exe" "bin/$t/"
           done
+      # No published binary holds the tests' keychain or host (the cargo feature
+      # `test-keys`): every target's binary and what each tarball holds are
+      # searched for their names. grep exits 1 for "not found"; only that lets the
+      # release go on (0 is found, 2 could not search).
+      - name: Search every binary for the tests' names
+        run: |
+          set -euo pipefail
+          held() {
+            for v in M1F_TEST_KEYS M1F_TEST_PORTAL; do
+              code=0
+              grep -aq "$v" "$1" || code=$?
+              case "$code" in
+                1) ;;
+                0) echo "::error::$2 holds $v"; exit 1 ;;
+                *) echo "::error::$2 could not be searched (grep exit $code)"; exit 1 ;;
+              esac
+            done
+          }
+          for t in ${{ matrix.targets }}; do
+            exe=m1f
+            case "$t" in *windows*) exe=m1f.exe ;; esac
+            held "target/$t/release/$exe" "the $t binary"
+            unpacked="$(mktemp -d)"
+            tar -C "$unpacked" -xzf "m1f-$t.tar.gz"
+            held "$unpacked/$exe" "m1f-$t.tar.gz"
+          done
+      # A binary that fails at startup is not published. This runs only what reads
+      # no key, in a home of its own: an account command without --profile is exit 2.
+      - name: Run what this runner can run
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            macOS) b=target/aarch64-apple-darwin/release/m1f ;;
+            Windows) b=target/x86_64-pc-windows-msvc/release/m1f.exe ;;
+            *) b=target/x86_64-unknown-linux-gnu/release/m1f ;;
+          esac
+          XDG_CONFIG_HOME="$(mktemp -d)"
+          HOME="$XDG_CONFIG_HOME/home"
+          USERPROFILE="$HOME"
+          mkdir -p "$HOME"
+          export HOME XDG_CONFIG_HOME USERPROFILE
+          "$b" --version
+          "$b" info > /dev/null
+          set +e; "$b" accounts list --json > /dev/null 2>&1; code=$?; set -e
+          test "$code" -eq 2
       # Claude Desktop picks a binary by OS, not by CPU, so the .mcpb carries
       # one universal macOS binary.
       - name: Universal macOS binary

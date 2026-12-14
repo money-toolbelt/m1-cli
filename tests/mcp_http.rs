@@ -1,8 +1,9 @@
 //! `m1f mcp --http` end to end: the real binary on 127.0.0.1, driven with raw
 //! HTTP the way the deploy-your-own connector's Worker reaches it through a
-//! tunnel. Keychain-free: the bearer token comes from `M1F_MCP_TOKEN`, and
-//! `M1F_KEYCHAIN_SERVICE` names a service that holds nothing, so the one
-//! call made fails on its arguments before any read. The rules the server
+//! tunnel. Keychain-free: the bearer token comes from `M1F_MCP_TOKEN`, every
+//! server runs in a home of its own with the tests' keychain in files
+//! (`M1F_TEST_KEYS`), and the one call made fails on its arguments before any
+//! read. The rules the server
 //! enforces are cli-common's, tested there; this holds m1f to them.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -22,18 +23,21 @@ const TOOLS: [&str; 5] = [
     "m1_trading",
 ];
 
-/// A keychain service that holds nothing, so no test reads a real session.
-const EMPTY_SERVICE: &str = "piekstra.m1f-test-empty";
+/// A home of the tests' own, never the owner's config, keychain or browser profile.
+fn home() -> &'static std::path::Path {
+    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| tempfile::tempdir().unwrap()).path()
+}
 
 fn m1f() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_m1f"));
     c.env_remove("M1F_MCP_TOKEN")
-        .env("M1F_KEYCHAIN_SERVICE", EMPTY_SERVICE)
-        .arg("--config")
-        .arg(std::env::temp_dir().join(format!(
-            "m1f-mcp-http-test-{}/config.json",
-            std::process::id()
-        )));
+        .env_remove("M1F_TEST_PORTAL")
+        .env("HOME", home())
+        .env("USERPROFILE", home())
+        .env("XDG_CONFIG_HOME", home().join(".config"))
+        .env("M1F_TEST_KEYS", "1")
+        .args(["--profile", "home"]);
     c
 }
 

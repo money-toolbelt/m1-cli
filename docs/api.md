@@ -151,7 +151,8 @@ synthetic copy of the shape.
 route: the stored bundle records that it came from Auth0 (its `auth0` field,
 which says where it renews), not which route handed it over. Its `browser_profile`
 says whether a profile is kept, not whether anything is signed in there. It is left
-out under `M1F_KEYCHAIN_SERVICE`, and with a warning when the path needs repair.
+out under the tests' keychain files (`M1F_TEST_KEYS`, a test build only), and with a
+warning when the path needs repair.
 
 **The shared-refresh-token trap.** Auth0 tenants normally rotate refresh
 tokens, and answer the reuse of a retired one by revoking the whole family. A
@@ -206,8 +207,10 @@ route. Every failure once Chrome has run in the kept profile adds that the profi
 stays and what removes it, whichever step failed
 (`commands::auth::through_the_window`).
 
-**The kept profile.** Chrome runs in
-`~/Library/Application Support/piekstra.m1f/browser-profile` on macOS and under
+**The kept profile.** Chrome runs in a profile kept for each m1f profile:
+`~/Library/Application Support/piekstra.m1f/browser-profile-<storage name>`, or
+`browser-profile` for the profile that adopted the sign-in from before profiles, on
+macOS, and under
 `$XDG_DATA_HOME` (or `~/.local/share`) on Linux, owner-only (`0700`), and it
 stays when the window closes, after a failed sign-in too (cli-common's DESIGN.md
 §2.2). Auth0's single sign-on cookie and M1's remembered device carry over, so a
@@ -698,21 +701,27 @@ Short, and none of it blocks the tool:
 
 ## Owner login checklist (browser session, since 2026-10-27)
 
+Since 0.8.0 every command but `status` names its profile; `home` here.
+
 1. **Probe unauthenticated** — `m1f status`. `NORMAL` means the endpoint is up;
    it says nothing about the password login (Trap 7).
-2. **Capture** — `m1f auth login --browser` (add `--overwrite` to replace a
-   stored session): sign in in the Chrome window it opens, if it asks; it closes
-   itself once the session is read. Without Chrome, the four steps in `m1f auth
-   login --help`: private window at dashboard.m1.com, the DevTools snippet,
-   `pbpaste | m1f auth login --browser-session --stdin`, close the window
-   without signing out.
-3. **Reads** — `m1f accounts list`, `m1f positions list`, `m1f net-worth`.
-   `m1f auth status` shows `method: browser-session` and the expiry.
+2. **Capture** — `m1f profiles add home` once (or `m1f profiles adopt home` for a
+   sign-in from before 0.8.0), then `m1f auth login --browser --profile home` (add
+   `--overwrite` to replace a stored session): sign in in the Chrome window it
+   opens, if it asks; it closes itself once the session is read. Without Chrome,
+   the four steps in `m1f auth login --help`: private window at dashboard.m1.com,
+   the DevTools snippet, `pbpaste | m1f auth login --browser-session --stdin
+   --profile home`, close the window without signing out.
+3. **Reads** — `m1f accounts list --profile home`, `m1f positions list --profile
+   home`, `m1f net-worth --profile home`. `m1f auth status --profile home` shows
+   `method: browser-session` and the expiry.
 4. **Afterwards** — reads renew the session on their own. When a renewal is
    refused (`invalid_grant`, exit 3), capture again (step 2, with
    `--overwrite`).
 
 ## Owner first-login checklist (as actually run, 2026-08-13 — password login, now blocked)
+
+Run before profiles; today each command after `status` takes `--profile <NAME>`.
 
 1. **Probe unauthenticated** — `m1f status` (or `m1f api query '{ __typename }'`).
    Live: `NORMAL`. HTML back would mean a Cloudflare challenge.

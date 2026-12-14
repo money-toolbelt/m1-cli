@@ -20,136 +20,146 @@ pub mod transfers;
 
 use std::cell::RefCell;
 
+use pk_cli_auth::profile::{store_renewal, store_signin};
 use pk_cli_auth::reauth::with_reauth;
 use pk_cli_auth::refresh_lock::{RefreshLock, Renewing};
+use pk_cli_config::profile::StoredProfile;
+use pk_cli_config::ConfigStore;
 use pk_cli_core::{CliError, CommonArgs, RangeArgs};
-use pk_cli_secrets::{CredentialStore, Secret};
 use serde_json::Value;
 
 use crate::client::{M1Client, PendingChallenge, TokenBundle};
 use crate::config::Config;
+use crate::store::Store;
 
 // The output contract lives in the shared crate; re-exported so the command
 // modules keep their short `use super::{emit, items, table_view}`.
 pub use pk_cli_core::output::{rows_of as items, table_view};
 
-/// Keychain account keys under service `piekstra.m1f`. Separate entries so the
-/// token bundle and a parked MFA challenge rotate independently.
-pub const TOKEN_ACCOUNT: &str = "tokens";
-pub const PENDING_ACCOUNT: &str = "pending-challenge";
-
+/// One command's view of one profile: `--profile`'s, checked against the config
+/// before anything reads the keychain.
 pub struct Ctx<'a> {
     pub common: &'a CommonArgs,
+    /// The config as the command started.
     pub cfg: &'a Config,
-    pub creds: &'a CredentialStore,
+    /// The config file, for what a command writes, and for the profiles as they are
+    /// now when a session is stored.
+    pub config: &'a ConfigStore,
+    pub store: &'a Store,
+    pub profile: StoredProfile,
     pub account_override: Option<&'a str>,
 }
 
 impl Ctx<'_> {
-    /// The account id to act on: `--account`/`M1F_ACCOUNT`, else config.
+    /// `text` with this profile's name where it says `<NAME>`: the commands m1f
+    /// names are written once, for every profile.
+    pub fn named(&self, text: &str) -> String {
+        text.replace("<NAME>", self.profile.name().as_str())
+    }
+
+    /// The account id to act on: `--account`, else the profile's default.
     ///
     /// Returns a usage error naming both fixes rather than silently picking
     /// one of several accounts — guessing wrong shows someone another
     /// account's holdings.
     pub fn account(&self) -> Result<String, CliError> {
-        self.account_override
-            .map(str::to_string)
-            .or_else(|| self.cfg.account.clone())
-            .ok_or_else(|| {
-                CliError::Usage(
-                    "no account selected — pass --account <ID> or run \
-                     `m1f config set account <ID>` (see `m1f accounts list`)"
-                        .into(),
-                )
-            })
+        self.selected_account()?.ok_or_else(|| {
+            CliError::Usage(self.named(
+                "no account selected — pass --account <ID> or run `m1f config set account <ID> \
+                 --profile <NAME>` (see `m1f accounts list --profile <NAME>`)",
+            ))
+        })
     }
 
-    /// The selected account for `holdings list`: `--account`/`M1F_ACCOUNT`,
-    /// else config — the per-account resolution every account-scoped command
-    /// uses, kept so an existing `config set account` still narrows holdings.
-    /// With nothing selected, holdings reads the household instead of failing.
-    pub fn selected_account(&self) -> Option<String> {
-        self.account_override
-            .map(str::to_string)
-            .or_else(|| self.cfg.account.clone())
+    /// The selected account for `holdings list`: `--account`, else the profile's
+    /// default — the per-account resolution every account-scoped command uses, kept
+    /// so a `config set account` still narrows holdings. With nothing selected,
+    /// holdings reads the household instead of failing.
+    pub fn selected_account(&self) -> Result<Option<String>, CliError> {
+        match self.account_override {
+            Some(account) => Ok(Some(account.to_string())),
+            None => self.cfg.account(&self.profile),
+        }
     }
 
     /// The one scope rule for household reads (`positions list`,
-    /// `dividends list`): every account on the login unless `--account` /
-    /// `M1F_ACCOUNT` names one. The config default account is deliberately
-    /// NOT consulted — a convenience setting must not silently narrow a
-    /// household capture. Pass the result to `accounts::scope`.
+    /// `dividends list`): every account on the login unless `--account` names
+    /// one. The profile's default account is deliberately NOT consulted — a
+    /// convenience setting must not silently narrow a household capture. Pass
+    /// the result to `accounts::scope`.
     pub fn household_selection(&self) -> Option<&str> {
         self.account_override
     }
 
+    /// The username this profile signs in with.
+    pub fn username(&self) -> Result<Option<String>, CliError> {
+        self.cfg.username(&self.profile)
+    }
+
     pub fn tokens(&self) -> Result<Option<TokenBundle>, CliError> {
-        let Some(raw) = self.creds.get(TOKEN_ACCOUNT)? else {
-            return Ok(None);
-        };
-        // A malformed bundle is treated as "not logged in" rather than a hard
-        // failure: the fix is the same login the user would run anyway.
-        Ok(serde_json::from_str(raw.expose()).ok())
+        self.store.tokens(&self.profile)
     }
 
-    fn store_tokens(&self, bundle: &TokenBundle) -> Result<(), CliError> {
-        let raw = serde_json::to_string(bundle)
-            .map_err(|e| CliError::Other(format!("serializing token bundle: {e}")))?;
-        self.creds.set(TOKEN_ACCOUNT, &Secret::new(raw))
+    /// The profiles as they are in the file now.
+    fn profiles_now(&self) -> Result<pk_cli_config::profile::Profiles, CliError> {
+        Ok(self.config.load::<Config>()?.profiles)
     }
 
-    /// Fail now if the lock a login's write needs is stuck or unusable, before
-    /// anyone signs in.
+    /// Fail now if a session could not be stored for this profile, before anyone
+    /// signs in: a lock that is stuck or unusable, a vault key that is lost.
     pub fn before_signin(&self) -> Result<(), CliError> {
-        RefreshLock::for_binary(crate::BIN)?.before_signin()
+        self.store.before_signin(&self.profile)
     }
 
     /// Fail now if the lock cannot be used at all, before a secret is read from a
     /// pipe. It does not wait on a busy one, so bad input still fails at once;
     /// [`Self::store_login`] does the waiting.
     pub fn lock_usable(&self) -> Result<(), CliError> {
-        RefreshLock::for_binary(crate::BIN)?
-            .try_hold(|| Ok(()))
-            .map(drop)
+        self.store.lock.try_hold(|| Ok(())).map(drop)
     }
 
     /// Store a session a login obtained, under the lock a renewal holds, so a
-    /// renewal in flight cannot overwrite it with the old session's tokens.
+    /// renewal in flight cannot overwrite it with the old session's tokens, and only
+    /// while this profile is still there: one removed meanwhile stores nothing.
     pub fn store_login(&self, bundle: &TokenBundle) -> Result<(), CliError> {
-        RefreshLock::for_binary(crate::BIN)?.store_signin(|| self.store_tokens(bundle))
+        store_signin(
+            &self.store.lock,
+            || self.profiles_now(),
+            &self.profile,
+            |_| self.store.put_tokens(&self.profile, bundle),
+        )
     }
 
     /// Delete the stored session, under the lock a renewal holds if it can be
     /// had, so a renewal in flight cannot store it again after the logout. The
     /// delete runs either way: the lock must not keep a credential on the machine.
-    ///
-    /// `store_login` and this are one call over the real keychain, which no test
-    /// may reach. `RefreshLock`'s own tests cover what these calls do.
+    /// It deletes by name and reads no key.
     pub fn forget_tokens(&self) -> Result<(), CliError> {
-        RefreshLock::forget_for_binary(crate::BIN, || self.creds.delete(TOKEN_ACCOUNT).map(|_| ()))
+        self.store
+            .lock
+            .forget(|| self.store.delete(&self.profile, crate::store::TOKENS))
+            .map(drop)
     }
 
     pub fn pending(&self) -> Result<Option<PendingChallenge>, CliError> {
-        let Some(raw) = self.creds.get(PENDING_ACCOUNT)? else {
-            return Ok(None);
-        };
-        Ok(serde_json::from_str(raw.expose()).ok())
+        self.store.pending(&self.profile)
     }
 
     pub fn store_pending(&self, pending: &PendingChallenge) -> Result<(), CliError> {
-        let raw = serde_json::to_string(pending)
-            .map_err(|e| CliError::Other(format!("serializing pending challenge: {e}")))?;
-        self.creds.set(PENDING_ACCOUNT, &Secret::new(raw))
+        self.store.put_pending(&self.profile, pending)
     }
 
     pub fn clear_pending(&self) -> Result<(), CliError> {
-        self.creds.delete(PENDING_ACCOUNT).map(|_| ())
+        self.store
+            .delete(&self.profile, crate::store::PENDING)
+            .map(drop)
     }
 
     /// An authenticated client built from a stored session.
     fn client_for(&self, bundle: Option<TokenBundle>) -> Result<M1Client, CliError> {
-        let bundle = bundle
-            .ok_or_else(|| CliError::Auth(format!("not logged in — run `{BROWSER_LOGIN}`")))?;
+        let bundle = bundle.ok_or_else(|| {
+            CliError::Auth(self.named(&format!("not logged in — run `{BROWSER_LOGIN}`")))
+        })?;
         M1Client::new(
             &self.cfg.base_url(),
             Some(bundle.access_token),
@@ -169,14 +179,24 @@ impl Ctx<'_> {
     /// token that `refresh` just wrote to the keychain.
     pub fn read<T>(&self, op: impl Fn(&M1Client) -> Result<T, CliError>) -> Result<T, CliError> {
         let presented = RefCell::new(None);
+        // The login this run started with: a later session of another login is
+        // refused, not read (`renew_session`).
+        let started = RefCell::new(None::<Option<String>>);
         with_reauth(
             || {
                 let bundle = self.tokens()?;
+                started
+                    .borrow_mut()
+                    .get_or_insert_with(|| bundle.as_ref().and_then(TokenBundle::account));
                 presented.replace(bundle.clone());
                 op(&self.client_for(bundle)?)
             },
-            || self.refresh(presented.borrow().as_ref()),
+            || {
+                let started = started.borrow().clone().flatten();
+                self.refresh(presented.borrow().as_ref(), started.as_deref())
+            },
         )
+        .map_err(|e| crate::named(e, self.profile.name()))
     }
 
     /// Exchange the stored refresh token for a new access token, given the
@@ -185,7 +205,11 @@ impl Ctx<'_> {
     /// Deliberately does *not* fall back to a password re-login: `m1f` never
     /// stores a password, and a fresh login can demand an MFA code that no
     /// unattended run could answer.
-    fn refresh(&self, presented: Option<&TokenBundle>) -> Result<(), CliError> {
+    fn refresh(
+        &self,
+        presented: Option<&TokenBundle>,
+        account: Option<&str>,
+    ) -> Result<(), CliError> {
         let refresh_token = renewable(
             self.cfg.auto_login(),
             presented.is_some(),
@@ -194,9 +218,9 @@ impl Ctx<'_> {
         )
         .map_err(CliError::Auth)?;
         renew_session(
-            &RefreshLock::for_binary(crate::BIN)?,
+            &self.store.lock,
             refresh_token,
-            presented.and_then(TokenBundle::account).as_deref(),
+            account,
             || self.tokens(),
             |stored, refresh_token| {
                 if !self.common.quiet {
@@ -209,7 +233,14 @@ impl Ctx<'_> {
                     None => auth::refresh_tokens(self, refresh_token),
                 }
             },
-            |fresh| self.store_tokens(fresh),
+            // The lock is held: the same check as a sign-in's, without taking it again.
+            |fresh| {
+                store_renewal(
+                    || self.profiles_now(),
+                    &self.profile,
+                    |_| self.store.put_tokens(&self.profile, fresh),
+                )
+            },
         )
     }
 }
@@ -340,7 +371,7 @@ pub fn paginate(rows: Vec<Value>, date_key: &str, range: &RangeArgs) -> Vec<Valu
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use std::cell::Cell;
@@ -456,56 +487,108 @@ mod tests {
         assert_eq!(paginate(rows(), "date", &RangeArgs::default()).len(), 3);
     }
 
-    fn ctx_parts(config_account: Option<&str>) -> (CommonArgs, Config, CredentialStore) {
-        let cfg = Config {
-            account: config_account.map(str::to_string),
-            ..Config::default()
-        };
-        // Constructing a store names the keychain service; it reads nothing.
-        (
-            CommonArgs::default(),
-            cfg,
-            CredentialStore::for_binary("m1f-test"),
-        )
+    /// A command's world in a temp dir: a config with profile `home`, whose default
+    /// account is `config_account`, and a store over `MemoryKeys`.
+    pub(crate) struct World {
+        pub common: CommonArgs,
+        pub cfg: Config,
+        pub config: ConfigStore,
+        pub store: Store,
+        _dir: tempfile::TempDir,
+    }
+
+    impl World {
+        pub fn new(config_account: Option<&str>) -> World {
+            use pk_cli_config::profile::ProfileName;
+            let dir = tempfile::tempdir().unwrap();
+            let config = ConfigStore::new(crate::BIN)
+                .with_override(Some(dir.path().join("config.json")))
+                .with_lock_dir(dir.path());
+            config
+                .update(|cfg: &mut Config| {
+                    let home = ProfileName::parse("home").unwrap();
+                    cfg.profiles.add(home.clone());
+                    let settings = crate::config::Settings {
+                        username: None,
+                        account: config_account.map(str::to_string),
+                    };
+                    cfg.profiles.set_settings(&home, &settings)
+                })
+                .unwrap();
+            let keys = std::sync::Arc::new(pk_cli_auth::vault::MemoryKeys::new());
+            World {
+                common: CommonArgs::default(),
+                cfg: config.load().unwrap(),
+                store: Store::at(keys, dir.path()),
+                config,
+                _dir: dir,
+            }
+        }
+
+        pub fn ctx(&self, account_override: Option<&'static str>) -> Ctx<'_> {
+            let home = pk_cli_config::profile::ProfileName::parse("home").unwrap();
+            Ctx {
+                common: &self.common,
+                cfg: &self.cfg,
+                config: &self.config,
+                store: &self.store,
+                profile: self.cfg.profiles.stored(&home).unwrap(),
+                account_override,
+            }
+        }
     }
 
     #[test]
     fn a_config_default_narrows_holdings_but_not_household_reads() {
-        let (common, cfg, creds) = ctx_parts(Some("acct-cfg"));
-        let ctx = Ctx {
-            common: &common,
-            cfg: &cfg,
-            creds: &creds,
-            account_override: None,
-        };
-        assert_eq!(ctx.selected_account().as_deref(), Some("acct-cfg"));
+        let w = World::new(Some("acct-cfg"));
+        let ctx = w.ctx(None);
+        assert_eq!(ctx.selected_account().unwrap().as_deref(), Some("acct-cfg"));
         assert_eq!(ctx.household_selection(), None);
     }
 
     #[test]
     fn an_explicit_account_narrows_both() {
-        let (common, cfg, creds) = ctx_parts(Some("acct-cfg"));
-        let ctx = Ctx {
-            common: &common,
-            cfg: &cfg,
-            creds: &creds,
-            account_override: Some("acct-flag"),
-        };
-        assert_eq!(ctx.selected_account().as_deref(), Some("acct-flag"));
+        let w = World::new(Some("acct-cfg"));
+        let ctx = w.ctx(Some("acct-flag"));
+        assert_eq!(
+            ctx.selected_account().unwrap().as_deref(),
+            Some("acct-flag")
+        );
         assert_eq!(ctx.household_selection(), Some("acct-flag"));
     }
 
     #[test]
     fn nothing_selected_means_the_household_for_both() {
-        let (common, cfg, creds) = ctx_parts(None);
-        let ctx = Ctx {
-            common: &common,
-            cfg: &cfg,
-            creds: &creds,
-            account_override: None,
-        };
-        assert_eq!(ctx.selected_account(), None);
+        let w = World::new(None);
+        let ctx = w.ctx(None);
+        assert_eq!(ctx.selected_account().unwrap(), None);
         assert_eq!(ctx.household_selection(), None);
+    }
+
+    /// A session stored for a profile removed meanwhile is not stored.
+    #[test]
+    fn a_sign_in_for_a_removed_profile_stores_nothing() {
+        let w = World::new(None);
+        let ctx = w.ctx(None);
+        w.config
+            .update(|cfg: &mut Config| {
+                cfg.profiles
+                    .remove(&pk_cli_config::profile::ProfileName::parse("home").unwrap());
+                Ok(())
+            })
+            .unwrap();
+        assert!(ctx.store_login(&session("dummy-refresh")).is_err());
+        assert_eq!(w.store.tokens(&ctx.profile).unwrap(), None);
+    }
+
+    #[test]
+    fn a_sign_in_is_stored_for_its_profile() {
+        let w = World::new(None);
+        let ctx = w.ctx(None);
+        ctx.store_login(&session("dummy-refresh")).unwrap();
+        assert_eq!(ctx.tokens().unwrap(), Some(session("dummy-refresh")));
+        ctx.forget_tokens().unwrap();
+        assert_eq!(ctx.tokens().unwrap(), None);
     }
 
     fn session(refresh: &str) -> TokenBundle {
@@ -655,7 +738,7 @@ mod tests {
         .unwrap();
     }
 
-    const LEGACY: &str = "m1f auth login";
+    const LEGACY: &str = "m1f auth login --profile <NAME>";
 
     #[test]
     fn refresh_proceeds_when_a_refresh_token_is_stored() {
@@ -689,7 +772,7 @@ mod tests {
         };
         let why = renewable(true, true, None, stored.login_hint()).expect_err("blocked");
         assert!(
-            why.contains("`m1f auth login --browser --overwrite`"),
+            why.contains("`m1f auth login --browser --overwrite --profile <NAME>`"),
             "{why}"
         );
     }
@@ -702,7 +785,10 @@ mod tests {
         for auto in [true, false] {
             let why = renewable(auto, false, None, BROWSER_LOGIN).expect_err("blocked");
             assert!(why.contains("not logged in"), "{why}");
-            assert!(why.contains("`m1f auth login --browser`"), "{why}");
+            assert!(
+                why.contains("`m1f auth login --browser --profile <NAME>`"),
+                "{why}"
+            );
             assert!(!why.contains("expired"), "misleading message: {why}");
         }
     }

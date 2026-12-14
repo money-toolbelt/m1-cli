@@ -38,17 +38,15 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - name: fmt
         run: cargo fmt --all -- --check
+      # The make targets, so CI runs what `make verify` runs: clippy with and
+      # without the tests' keychain (`test-keys`), the tests with it, and the
+      # smoke run, which also checks that a plain build holds none of its names.
       - name: clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: make lint
       - name: test
-        run: cargo test --all --locked
-      - name: "smoke (offline: version/help/info need no network or creds)"
-        run: |
-          cargo build --release --locked
-          ./target/release/m1f --version
-          ./target/release/m1f --help > /dev/null
-          ./target/release/m1f info > /dev/null
-          ./target/release/m1f mcp --list-tools > /dev/null
+        run: make test
+      - name: "smoke (offline, in a home of its own; no network or creds)"
+        run: make smoke
 
   security:
     name: security

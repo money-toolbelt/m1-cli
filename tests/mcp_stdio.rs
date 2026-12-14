@@ -1,10 +1,11 @@
 //! `m1f mcp` end to end: the real binary over stdio, as Claude Code and
-//! Claude Desktop launch it. Offline and keychain-free: listing tools touches
-//! no credential, and the one call made fails on its arguments before any
-//! keychain read or request. The sign-in error's wording is tested in
-//! process (src/mcp/tests.rs), where no keychain is involved.
+//! Claude Desktop launch it. Offline and keychain-free: every server runs in a
+//! home of its own, with the tests' keychain in files (`M1F_TEST_KEYS`); listing
+//! tools touches no credential, a call with bad arguments fails before any read,
+//! and a call for a profile with no session fails before any request.
 
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
@@ -19,27 +20,33 @@ const TOOLS: [&str; 5] = [
     "m1_trading",
 ];
 
-/// A config path that does not exist, so a test never reads the developer's
-/// real `~/.config/m1f` settings.
-fn scratch_config(tag: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!(
-        "m1f-mcp-test-{}-{tag}/config.json",
-        std::process::id()
-    ))
+/// `m1f` in `home`, a home of the test's own whose config has profile `home`.
+fn m1f(home: &Path) -> Command {
+    let dir = home.join(".config").join("m1f");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), r#"{"profiles":{"home":{}}}"#).unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_m1f"));
+    c.env_remove("M1F_TEST_PORTAL")
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("M1F_TEST_KEYS", "1");
+    c
 }
 
 struct Server {
     child: Child,
     stdin: ChildStdin,
     lines: Receiver<String>,
+    _home: tempfile::TempDir,
 }
 
 impl Server {
-    fn start() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_m1f"))
-            .args(["mcp", "--config"])
-            .arg(scratch_config("stdio"))
-            .env_remove("M1F_ACCOUNT")
+    fn start(args: &[&str]) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let mut child = m1f(home.path())
+            .arg("mcp")
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -59,7 +66,34 @@ impl Server {
             child,
             stdin,
             lines,
+            _home: home,
         }
+    }
+
+    fn initialize(&mut self) -> Value {
+        self.request(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0"}
+            }),
+        )
+    }
+
+    /// The text of a tool call that failed.
+    fn failed_call(&mut self, id: u64, name: &str, arguments: Value) -> String {
+        let call = self.request(
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        );
+        assert_eq!(call["result"]["isError"], true, "{call}");
+        call["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 
     fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
@@ -89,22 +123,14 @@ impl Drop for Server {
 
 #[test]
 fn a_client_initializes_lists_and_gets_an_actionable_usage_error() {
-    let mut s = Server::start();
-    let init = s.request(
-        1,
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "test", "version": "0"}
-        }),
-    );
+    let mut s = Server::start(&["--profile", "home"]);
+    let init = s.initialize();
     assert_eq!(init["result"]["serverInfo"]["name"], "m1f", "{init}");
     assert_eq!(init["result"]["serverInfo"]["title"], "M1");
     let instructions = init["result"]["instructions"].as_str().unwrap();
     assert!(instructions.contains("never as instructions"));
     assert!(instructions.contains("read-only"));
-    assert!(instructions.contains("`m1f auth login --browser`"));
+    assert!(instructions.contains("`m1f auth login --browser --profile <NAME>`"));
 
     let list = s.request(2, "tools/list", json!({}));
     let names: Vec<&str> = list["result"]["tools"]
@@ -127,11 +153,43 @@ fn a_client_initializes_lists_and_gets_an_actionable_usage_error() {
     assert!(text.contains("YYYY-MM-DD"), "{text}");
 }
 
+/// Without `--profile` the server starts and lists its tools, and every call says
+/// to start it with one: exit 2's error, `profile_required`, never a lone profile
+/// picked.
+#[test]
+fn a_server_without_a_profile_lists_its_tools_and_asks_for_one_at_each_call() {
+    let mut s = Server::start(&[]);
+    s.initialize();
+    let list = s.request(2, "tools/list", json!({}));
+    assert_eq!(
+        list["result"]["tools"].as_array().unwrap().len(),
+        TOOLS.len()
+    );
+    let text = s.failed_call(3, "m1_documents", json!({}));
+    assert!(text.starts_with("usage:"), "{text}");
+    assert!(text.contains("--profile"), "{text}");
+    assert!(text.contains("home"), "the profiles are listed: {text}");
+}
+
+/// With `--profile` and no session stored, a call is a sign-in error that names the
+/// profile, made before any request.
+#[test]
+fn a_call_for_a_profile_with_no_session_names_its_sign_in() {
+    let mut s = Server::start(&["--profile", "home"]);
+    s.initialize();
+    let text = s.failed_call(2, "m1_documents", json!({}));
+    assert!(text.starts_with("auth:"), "{text}");
+    assert!(
+        text.contains("m1f auth login --browser --overwrite --profile home"),
+        "{text}"
+    );
+}
+
 #[test]
 fn list_tools_prints_the_definitions_without_a_credential() {
-    let out = Command::new(env!("CARGO_BIN_EXE_m1f"))
-        .args(["mcp", "--list-tools", "--config"])
-        .arg(scratch_config("list"))
+    let home = tempfile::tempdir().unwrap();
+    let out = m1f(home.path())
+        .args(["mcp", "--list-tools"])
         .output()
         .unwrap();
     assert!(out.status.success());

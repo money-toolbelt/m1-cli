@@ -109,12 +109,15 @@ render partial data as if it were complete.
   nothing. Only a 401 or M1's own JSON is `Auth`. A 429, a 5xx or a dropped connection
   keeps "if reads keep failing".
 - **`auth logout` removes the kept profile, and no test may reach the real one.**
-  Its removal goes through the `run_logout` seam: the binary binds
-  `forget_profile(BIN)`, tests bind `forget_profile_in` under a temp dir
-  (`pk-cli-browser`'s `test-util`, a dev-dependency only). Every step of a logout is
-  attempted even after one fails, the profile last, so a keychain or config failure
-  does not leave it behind, and it loads no config (`reads_config`), so a file that
-  cannot be parsed stops nothing. The error is built from the inner messages, says
+  Every browser-profile call goes through `src/browser_profiles.rs`: its
+  `#[cfg(not(test))]` half calls pk-cli-browser's plain functions and finds or
+  removes nothing under `M1F_TEST_KEYS` (`store::hermetic`); its `#[cfg(test)]` half
+  uses the `_in(root, …)` functions under a directory each test sets (`root`), and
+  finds nothing without one. `grep -rn 'named_profile\|forget_profile\|profile_exists' src`
+  must show the plain functions only in the first half. The logout's steps go through
+  the `run_logout` seam. Every step of a logout is attempted even after one fails, the
+  profile last, so a keychain or config failure does not leave it behind. It needs a
+  config it can parse, since `--profile` is looked up there. The error is built from the inner messages, says
   what is cleared and what remains, and keeps the first failure's exit code
   (`LogoutSteps::report`).
 - **Tests never launch Chrome.** The browser capture is tested offline: the
@@ -130,11 +133,58 @@ render partial data as if it were complete.
   password again — by design. Storing a password to avoid that second prompt
   would trade a real security property for a keystroke.
 
+## Profiles (cli-common DESIGN.md §2.5)
+
+Every command that touches an M1 login takes `--profile <NAME>` (`ProfileFlag<Help>`,
+`Help::SIGN_IN` is the browser login), with no default, no variable and no lone
+profile picked. `main::as_profile` calls `require` before anything else and builds the
+`Ctx`, which carries the `StoredProfile`, and fills `<NAME>` in its errors
+(`main::named`). Profile-free: `info`, `status`, `completions`, `self-update`,
+`config path|show`, `config set|unset base_url|auto_login`, `profiles …`, `auth reset`,
+`mcp` (each call needs the server's `--profile`; `tools/list` does not).
+
+- **Storage** (`src/store.rs`). The profile that adopted the session from before
+  profiles (`legacy_credential` `tokens`) keeps the keychain items `tokens` and
+  `pending-challenge`; every other profile has the vault entries
+  `<storage name>/tokens` and `<storage name>/pending-challenge`. `Store::delete`
+  goes by name and reads no key (`Vault::remove_entries`). Never rename a keychain
+  item: that forces a new Always Allow.
+- **Settings** (`src/config.rs`). `username` and `account` are per profile
+  (`Settings`); the adopted profile reads the top-level ones from before profiles,
+  and `config set` of it writes both, so the release before still reads them.
+  `base_url` and `auto_login` are every profile's. `M1F_ACCOUNT` is gone; `-a`
+  stays.
+- **Browser profile** (`src/browser_profiles.rs`). The adopted profile keeps the
+  unnamed one from before profiles; others `Launch::profile_name(storage)`.
+- **Writes.** A sign-in stores through `pk_cli_auth::profile::store_signin`
+  (`Ctx::store_login`) or, for `--browser`, `browser_signin`, which checks before
+  Chrome opens and again under the lock that the profile is still there; a renewal
+  stores through `store_renewal` inside `RefreshLock::renew`, whose `Renewing::For`
+  compares the access token's `sub` with the one the run started with
+  (`TokenBundle::account`), so a session another login stored meanwhile is refused
+  (`account_mismatch`). Config writes go through `ConfigStore::update`.
+- **Removal** (`src/profiles.rs`) is `remove_with_browser`: reachable, browser
+  profile, the entries by name under the lock, then the config entry; for the
+  adopted profile also the top-level `username` and `account`.
+- **`mcp`** pins its profile with `Pinned` and reads the config at every call, so
+  a rename is followed and a removal refused. The manifest's `user_config.profile`
+  is passed as `--profile`.
+- **Tests** use the cargo feature `test-keys`: `M1F_TEST_KEYS` puts the keychain in
+  files under `$XDG_CONFIG_HOME/m1f/test-keys` (and makes `hermetic()` true), and
+  `M1F_TEST_PORTAL` replaces M1's host. The black-box tests that need them have
+  `required-features`; `make test` and `make lint` pass the feature, `make lint`
+  also runs clippy on a plain build, and `make smoke` and the release job grep the
+  plain binary for both names, where only grep's exit 1 passes. Every process a test
+  starts gets its own `HOME` and `XDG_CONFIG_HOME`; a unit test's `ConfigStore` and
+  `RefreshLock` are in a temp dir (`commands::tests::World`).
+
 ## Secrets
 
 - Only via interactive prompt, `--stdin`, or `--from-env <VAR>`. **Never argv** —
   it lands in shell history and every process listing.
-- Only in the OS keychain, service `piekstra.m1f`. Never a file, never a log.
+- Only in the OS keychain, service `piekstra.m1f`: the items from before profiles,
+  and the vault's key, under which every other profile's session is encrypted in
+  `~/.config/m1f/vault/`. Never a plain file, never a log.
 - `--verbose` prints request shapes, never tokens, `Authorization` headers,
   cookies, or full account numbers.
 - See `SECURITY.md` for exactly what is stored where.
@@ -177,9 +227,12 @@ it holds the lock, and posts no grant if the stored refresh token changed. A
 login and a logout hold it around their keychain write only, never across the
 sign-in: a login checks it first (`Ctx::before_signin`), stores through
 `Ctx::store_login`, and a logout's delete runs with or without it
-(`Ctx::forget_tokens`). The tools never sign in: an auth error asks the user to run
-`m1f auth login --browser --overwrite` in a terminal (the profile's standard remedy
-names plain `auth login`, which M1 now refuses), or to wait first after a block at the
+(`Ctx::forget_tokens`). The server acts for the profile `m1f mcp --profile <NAME>`
+named, pinned by storage name (`Pinned`): `LiveSource::with_ctx` loads the config
+at each call. The tools never sign in: an auth error asks the user to run
+`m1f auth login --browser --overwrite --profile <NAME>` in a terminal, with the
+profile's name filled in (`Source::profile`; the profile's standard remedy names
+plain `auth login`, which M1 now refuses), or to wait first after a block at the
 edge.
 
 - Tests: `src/mcp/tests.rs` runs every tool in process over the fixtures
@@ -198,13 +251,15 @@ edge.
   `type`, because results can leave this computer (SECURITY.md).
   `cap_estimates` cuts estimated rows to `SIZE_BUDGET`, in turn across accounts,
   and never orders or transfers.
-- Releases attach `m1f-<version>.mcpb`, a Claude Desktop extension with no
-  settings: it reads the keychain session.
+- Releases attach `m1f-<version>.mcpb`, a Claude Desktop extension with one
+  required setting, `profile`, passed as `--profile`: it reads that profile's
+  keychain session.
 - `m1f mcp --http --port <PORT>` (pk-cli-mcp's `http` feature) serves the
   same tools on 127.0.0.1 behind a bearer token for the deploy-your-own
   connector's home module (`HOME_M1`); `tests/mcp_http.rs` drives it with
-  the token in `M1F_MCP_TOKEN` and an empty `M1F_KEYCHAIN_SERVICE`, so it
-  reads no keychain. It outlives `self-update`, whose note (`pk_cli_mcp::restart_note`)
+  the token in `M1F_MCP_TOKEN` and the tests' keychain files, so it reads no
+  keychain. The token is the server's, shared by every profile's server; no
+  profile's `auth logout` removes it. It outlives `self-update`, whose note (`pk_cli_mcp::restart_note`)
   tells the owner to restart it; its start line names the version.
 
 ## Output contract
@@ -231,13 +286,13 @@ does too when no account is selected. Three rules, so the next such command
 reuses the seam instead of re-implementing account selection:
 
 1. **Scope comes from `Ctx::household_selection()`** — every account unless
-   `--account`/`M1F_ACCOUNT` names one. The config default account is NOT
+   `--account` names one. The profile's default account is NOT
    consulted, so a convenience setting cannot silently narrow a household
    capture. `holdings list` is the documented exception: it keeps
-   `Ctx::selected_account()` (flag, env, then config) for backward
+   `Ctx::selected_account()` (flag, then the profile's default) for backward
    compatibility and only spans the household when nothing is selected.
    `trading` follows `holdings list`: it answers "what is queued here", so a
-   config default narrows it, and its help says so.
+   profile's default narrows it, and its help says so.
 2. **Fan out with `accounts::scope` + `accounts::rows_across`.** Every row is
    stamped by `AccountRef::stamp` with `account_id`, `account_name`,
    `registration` and `is_retirement`.
@@ -255,9 +310,10 @@ records the live shapes behind these commands.
 
 ## Exit codes
 
-0 ok · 1 unexpected · 2 usage · 3 auth · 4 not found · 5 upstream, or another
-`m1f` process holding the token-refresh lock past the wait · 6 confirmation
-required. **Validate arguments before touching the keychain or the
+0 ok · 1 unexpected · 2 usage, or no `--profile` (`profile_required`,
+`profile_unknown`, `profile_invalid`) · 3 auth · 4 not found · 5 upstream, another
+`m1f` process holding the token-refresh lock past the wait, or the config lock held
+for 10 s · 6 confirmation required. **Validate arguments before touching the keychain or the
 network**, so `--help` and bad input never prompt, hang, or spend a request.
 
 ## Fixtures
@@ -278,7 +334,10 @@ src/main.rs        clap tree, exit-code mapping
 src/auth0.rs       the browser session: the --browser capture, the session
                    reader both routes share, Auth0 token refresh
 src/client.rs      GraphQL transport: the errors[] envelope check, token refresh
-src/config.rs      non-secret settings (~/.config/m1f/config.json)
+src/config.rs      non-secret settings (~/.config/m1f/config.json), per profile
+src/store.rs       where each profile's session is kept; the tests' key files
+src/profiles.rs    `m1f profiles`: the ProfileHost
+src/browser_profiles.rs  the kept Chrome profiles, one per profile
 src/graphql.rs     operation documents + the read-only guard
 src/parse.rs       response → DTO helpers (nodes, money, dates, require_node)
 src/commands/      one module per command group (incl. lots, status, and the
@@ -299,10 +358,8 @@ over ad-hoc curl, since that exercises the real code path.
 For the MCP tools, drive the installed `m1f mcp` over stdio with JSON-RPC
 lines (`initialize`, `tools/list`, `tools/call`); `m1f mcp --list-tools`
 prints the definitions without a credential. To see the sign-in error
-without opening the real session, set `M1F_KEYCHAIN_SERVICE` to a service
-that holds nothing: a missing keychain item is read without a prompt and
-fails as "not logged in". The variable only renames which entry is read; it
-never carries a session, and it moves neither the kept browser profile nor the
-config: under it `auth logout` leaves both in place and says so
-(`keychain_redirected`), a sign-in writes no config, and `--browser` uses a scratch
-profile.
+without opening the real session, start it with a profile that has none
+(`m1f profiles add scratch`, then `m1f mcp --profile scratch`): an empty vault
+reads no keychain item, and the call fails as "not logged in". Remove it after
+(`m1f profiles remove scratch --force`). Dogfood only with the owner's say-so:
+a sign-in or a read of a real profile is a live run.

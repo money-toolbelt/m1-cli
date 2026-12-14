@@ -199,7 +199,7 @@ fn narrow(all: Vec<AccountRef>, selected: Option<&str>) -> Result<Vec<AccountRef
             let hit: Vec<AccountRef> = all.into_iter().filter(|a| a.id == id).collect();
             if hit.is_empty() {
                 return Err(CliError::NotFound(format!(
-                    "no account `{id}` on this login (see `m1f accounts list`)"
+                    "no account `{id}` on this login (see `m1f accounts list --profile <NAME>`)"
                 )));
             }
             Ok(hit)

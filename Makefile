@@ -19,11 +19,13 @@ release:
 	$(CARGO) build --release
 	@$(SIGN)
 
+# `test-keys` gives the black-box tests their keychain in files; a release has none.
 test:
-	$(CARGO) test --all
+	$(CARGO) test --all --locked --features test-keys
 
 lint:
-	$(CARGO) clippy --all-targets -- -D warnings
+	$(CARGO) clippy --all-targets --locked --features test-keys -- -D warnings
+	$(CARGO) clippy --locked -- -D warnings
 
 fmt:
 	$(CARGO) fmt --all
@@ -51,12 +53,30 @@ install:
 deps:
 	$(CARGO) fetch
 
-# Cheap sanity checks needing no config or network: version + top-level help.
+# Cheap sanity checks needing no config or network, in a home of their own: version,
+# help, the commands that need no profile, and an account command without --profile,
+# which must be exit 2. The plain build must not hold the tests' names: grep exit 1
+# ("not found") is the only pass; 0 (found) and 2 (grep failed) both fail.
+SMOKE_HOME := $(CURDIR)/target/smoke
+SMOKE_ENV := HOME=$(SMOKE_HOME) USERPROFILE=$(SMOKE_HOME) XDG_CONFIG_HOME=$(SMOKE_HOME)/.config
 smoke: release
-	./target/release/$(BIN) --version
-	./target/release/$(BIN) --help > /dev/null
-	./target/release/$(BIN) info > /dev/null
-	./target/release/$(BIN) mcp --list-tools > /dev/null
+	@for v in M1F_TEST_KEYS M1F_TEST_PORTAL; do \
+		code=0; grep -aq $$v ./target/release/$(BIN) || code=$$?; \
+		case $$code in \
+			1) ;; \
+			0) echo "smoke: the plain build holds $$v"; exit 1 ;; \
+			*) echo "smoke: ./target/release/$(BIN) could not be searched (grep exit $$code)"; exit 1 ;; \
+		esac; \
+	done
+	@rm -rf $(SMOKE_HOME) && mkdir -p $(SMOKE_HOME)
+	$(SMOKE_ENV) ./target/release/$(BIN) --version
+	$(SMOKE_ENV) ./target/release/$(BIN) --help > /dev/null
+	$(SMOKE_ENV) ./target/release/$(BIN) info > /dev/null
+	$(SMOKE_ENV) ./target/release/$(BIN) mcp --list-tools > /dev/null
+	$(SMOKE_ENV) ./target/release/$(BIN) profiles list --json > /dev/null
+	@code=0; $(SMOKE_ENV) ./target/release/$(BIN) accounts list >/dev/null 2>&1 || code=$$?; \
+		test $$code -eq 2 || { echo "smoke: an account command without --profile is exit $$code, not 2"; exit 1; }
+	@echo "smoke ok"
 
 verify: fmt-check lint test smoke
 

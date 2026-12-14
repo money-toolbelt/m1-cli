@@ -114,7 +114,7 @@ pub fn download(ctx: &Ctx, args: &DownloadArgs) -> Result<(), CliError> {
         (true, _) => download_all(ctx, args),
         (false, Some(id)) => download_one(ctx, id, args),
         (false, None) => Err(CliError::Usage(
-            "give a document id (see `m1f documents list`) or --all".into(),
+            "give a document id (see `m1f documents list --profile <NAME>`) or --all".into(),
         )),
     }
 }

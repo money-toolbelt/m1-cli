@@ -1,6 +1,6 @@
 [package]
 name = "m1-cli"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 # pk-cli-auth (cli-common v0.20.0) needs 1.89.
 rust-version = "1.89"
@@ -15,6 +15,27 @@ categories = ["command-line-utilities"]
 [[bin]]
 name = "m1f"
 path = "src/main.rs"
+
+[features]
+# The black-box tests' keychain, in files (M1F_TEST_KEYS), and their M1 host
+# (M1F_TEST_PORTAL). Off in every build that ships.
+test-keys = []
+
+[[test]]
+name = "cli_surface"
+required-features = ["test-keys"]
+
+[[test]]
+name = "mcp_stdio"
+required-features = ["test-keys"]
+
+[[test]]
+name = "mcp_http"
+required-features = ["test-keys"]
+
+[[test]]
+name = "profiles"
+required-features = ["test-keys"]
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
