@@ -59,23 +59,24 @@
 
 **Rolling back to 0.7.0**
 
-0.7.0 reads `config.json` as 0.8.0 leaves it: it ignores `profiles`, and the top-level
-`username` and `account` are the adopted profile's, kept current there. It reads that
-profile's session (the keychain items `tokens` and `pending-challenge`) and its browser
-profile where they always were, and renews the session in place. It does not see
-profiles added on 0.8.0. It drops `profiles` when it writes the config, and its `auth
-logout --forget` deletes the file, so save the 0.8.0 file first with the README's
-"Rolling back to 0.7.0" block, which is safe to run twice and does nothing without a
-file. A launchd agent that passes `--profile` loses the argument for 0.7.0. If another
-M1 login signed in meanwhile, run `m1f accounts list` first and sign in again when the
-login changed.
+Install 0.7.0; nothing else. It reads `config.json` as 0.8.0 leaves it: it ignores
+`profiles`, and the top-level `username` and `account` are the adopted profile's, kept
+current there. It reads that profile's session (the keychain items `tokens` and
+`pending-challenge`) and its browser profile where they always were, and renews the
+session in place. It does not see profiles added on 0.8.0. A launchd agent that passes
+`--profile` loses the argument for 0.7.0. If another M1 login signed in meanwhile, run
+`m1f accounts list` first and sign in again when the login changed.
 
 **Way back**
 
-Install 0.8.0 and put the saved file back with the README's "Way back to 0.8.0" block,
-whatever 0.7.0 did to `config.json`. What 0.7.0 changed in the config is not in the
-restored file; run `m1f auth status --profile <NAME>` first. To leave 0.8.0 for good,
-`m1f profiles remove` each profile added on it (not the adopted one), then install
+Install 0.8.0; nothing else. 0.7.0 drops `profiles` when it writes the config and
+deletes the file on `auth logout --forget`, so every 0.8.0 command that can change the
+config keeps a copy while it has profiles, `config.json.profiles` (`0600`, written
+atomically), and deletes it with the last profile. When 0.8.0 then finds `config.json`
+without profiles and the copy with them, it puts the copy's `profiles` back into the
+file as 0.7.0 left it, keeping every setting 0.7.0 wrote; it never puts the copy in
+place of the file. Run `m1f auth status --profile <NAME>` first. To leave 0.8.0 for
+good, `m1f profiles remove` each profile added on it (not the adopted one), then install
 0.7.0 and delete `config.json.profiles` and `config.json.before-storage-names`.
 
 ## v0.7.0 — 2026-11-04

@@ -381,36 +381,6 @@ fn the_test_only_names_are_behind_the_feature() {
     }
 }
 
-/// The README's block after `<!-- marker -->`.
-fn readme_block(marker: &str) -> String {
-    let readme =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap();
-    let after = readme
-        .split_once(&format!("<!-- {marker} -->\n```sh\n"))
-        .unwrap_or_else(|| panic!("no {marker} block"))
-        .1;
-    after.split_once("```").unwrap().0.to_string()
-}
-
-/// Run a README block with `sh`, with nothing of the caller's environment but PATH
-/// and a home of the test's, so no command in it can reach an installed `m1f` or
-/// the owner's files. Every block exits 0, whatever it finds.
-fn run_block(home: &Home, block: &str) {
-    let out = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(block)
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
-        .env("HOME", home.0.path())
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{block}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 /// What 0.7.0's `Config` was: four optional settings and nothing else, read with
 /// serde's defaults, which ignore a field they do not know.
 #[derive(serde::Deserialize, Debug, PartialEq)]
@@ -421,98 +391,116 @@ struct ConfigV07 {
     auto_login: Option<bool>,
 }
 
-/// The files of `~/.config/m1f` that the blocks touch, by name, with their contents.
-fn config_files(home: &Home) -> Vec<(String, String)> {
-    let mut files: Vec<(String, String)> = std::fs::read_dir(home.dir())
-        .map(|dir| {
-            dir.filter_map(Result::ok)
-                .filter(|e| e.file_name().to_string_lossy().starts_with("config.json"))
-                .filter(|e| !e.file_name().to_string_lossy().ends_with(".lock"))
-                .map(|e| {
-                    let text = std::fs::read_to_string(e.path()).unwrap();
-                    (e.file_name().to_string_lossy().into_owned(), text)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    files.sort();
-    files
-}
+impl Home {
+    fn copy(&self) -> PathBuf {
+        self.dir().join("config.json.profiles")
+    }
 
-/// The README's rollback and way back, each run twice, over a scratch home in each
-/// state 0.8.0 can leave: no file, a 0.7.0 file never adopted, and a 0.8.0 file with
-/// an adopted and an added profile. 0.7.0 reads that last one as it is; after 0.7.0
-/// rewrote it or deleted it, the way back gives 0.8.0 its profiles again.
-#[cfg(unix)]
-#[test]
-fn the_readmes_rollback_blocks_work_from_every_state() {
-    let (rollback, way_back) = (readme_block("rollback"), readme_block("way-back"));
-    let twice = |home: &Home, block: &str| {
-        run_block(home, block);
-        run_block(home, block);
-    };
+    fn copy_json(&self) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(self.copy()).unwrap()).unwrap()
+    }
 
-    // No file: nothing to save, nothing made.
-    let home = Home::new();
-    std::fs::remove_dir_all(home.dir()).unwrap();
-    twice(&home, &rollback);
-    twice(&home, &way_back);
-    assert!(!home.dir().exists(), "the blocks make nothing");
-
-    // A 0.7.0 file: nothing to save; 0.7.0 reads it as it was.
-    let home = Home::new();
-    let v07 = json!({"username": "owner@example.invalid", "account": "acct-old"});
-    home.write_config(v07.clone());
-    let before = config_files(&home);
-    twice(&home, &rollback);
-    assert_eq!(config_files(&home), before);
-    twice(&home, &way_back);
-    assert_eq!(config_files(&home), before);
-
-    // A 0.8.0 file with profiles.
-    let upgraded_home = || {
+    /// 0.8.0 after `profiles adopt home` and `profiles add work`, with the adopted
+    /// profile's account set.
+    fn upgraded() -> Home {
         let home = Home::new();
-        home.write_config(v07.clone());
+        home.write_config(json!({"username": "owner@example.invalid", "account": "acct-old"}));
         std::fs::create_dir_all(home.item("x").parent().unwrap()).unwrap();
         std::fs::write(home.item("tokens"), session("old").to_string()).unwrap();
         home.ok(&["profiles", "adopt", "home"]);
         home.ok(&["profiles", "add", "work"]);
         home.ok(&["config", "set", "account", "acct-new", "--profile", "home"]);
         home
-    };
-    for after_07 in ["read only", "rewrote", "deleted"] {
-        let home = upgraded_home();
-        let upgraded = home.config();
-        twice(&home, &rollback);
-        assert_eq!(home.config(), upgraded, "the rollback changes no setting");
-        let saved = std::fs::read_to_string(home.dir().join("config.json.profiles")).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&saved).unwrap(), upgraded);
-        // 0.7.0 reads the file as it is, with the adopted profile's settings.
-        let read: ConfigV07 = serde_json::from_value(upgraded.clone()).unwrap();
-        assert_eq!(read.username.as_deref(), Some("owner@example.invalid"));
-        assert_eq!(read.account.as_deref(), Some("acct-new"));
-        match after_07 {
-            "rewrote" => home.write_config(json!({"account": "acct-07"})),
-            "deleted" => std::fs::remove_file(home.dir().join("config.json")).unwrap(),
-            _ => {}
-        }
-        twice(&home, &way_back);
-        assert_eq!(
-            home.config(),
-            upgraded,
-            "{after_07}: 0.8.0 gets its profiles back"
-        );
-        assert!(!home.dir().join("config.json.profiles").exists());
-        assert!(home.signed_in("home"), "{after_07}");
-        assert_eq!(
-            home.json(&["profiles", "list"])["profiles"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2,
-            "{after_07}"
-        );
     }
+
+    fn profile_count(&self) -> usize {
+        self.json(&["profiles", "list"])["profiles"]
+            .as_array()
+            .unwrap()
+            .len()
+    }
+}
+
+/// Every command that can change the config keeps `config.json.profiles` current,
+/// owner-only, and 0.7.0 reads the file 0.8.0 wrote as it is.
+#[cfg(unix)]
+#[test]
+fn the_copy_for_the_way_back_follows_every_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::upgraded();
+    assert_eq!(home.copy_json(), home.config());
+    let mode = std::fs::metadata(home.copy()).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let read: ConfigV07 = serde_json::from_value(home.config()).unwrap();
+    assert_eq!(read.username.as_deref(), Some("owner@example.invalid"));
+    assert_eq!(read.account.as_deref(), Some("acct-new"));
+    for change in [
+        &["profiles", "rename", "work", "job"][..],
+        &["config", "set", "account", "acct-job", "--profile", "job"],
+        &["-q", "auth", "logout", "--forget", "--profile", "job"],
+        &["profiles", "remove", "job", "--force"],
+    ] {
+        home.ok(change);
+        assert_eq!(home.copy_json(), home.config(), "after {change:?}");
+    }
+    // A read writes nothing and leaves the copy as it is.
+    let before = std::fs::read(home.copy()).unwrap();
+    home.ok(&["auth", "status", "--profile", "home"]);
+    assert_eq!(std::fs::read(home.copy()).unwrap(), before);
+    // With the last profile gone the copy goes, so no removed profile comes back.
+    home.ok(&["profiles", "remove", "home", "--force"]);
+    assert!(!home.copy().exists());
+    home.write_config(json!({"account": "acct-07"}));
+    assert_eq!(home.profile_count(), 0);
+}
+
+/// The way back after 0.7.0 rewrote the file: the profiles come back into the file as
+/// 0.7.0 left it, and what it wrote stays. The copy is older than the file, and is
+/// never put in its place.
+#[test]
+fn the_way_back_keeps_what_the_release_before_wrote() {
+    let home = Home::upgraded();
+    let saved = home.copy_json();
+    // 0.7.0 wrote the file after the copy was taken: no profiles, a newer account.
+    home.write_config(
+        json!({"username": "owner@example.invalid", "account": "acct-07", "auto_login": false}),
+    );
+    assert_eq!(home.profile_count(), 2, "the profiles are back");
+    let config = home.config();
+    assert_eq!(config["account"], "acct-07", "0.7.0's account stays");
+    assert_eq!(config["auto_login"], false, "0.7.0's setting stays");
+    assert_eq!(config["profiles"], saved["profiles"]);
+    assert!(home.signed_in("home"), "the adopted session reads again");
+    // Again: nothing changes.
+    let once = home.config();
+    home.ok(&["profiles", "list"]);
+    assert_eq!(home.config(), once);
+}
+
+/// The way back after 0.7.0's `auth logout --forget` deleted the file: the profiles
+/// alone come back, and none of the settings the logout cleared.
+#[test]
+fn the_way_back_after_the_file_was_deleted() {
+    let home = Home::upgraded();
+    std::fs::remove_file(home.dir().join("config.json")).unwrap();
+    assert_eq!(home.profile_count(), 2);
+    let config = home.config();
+    assert!(
+        config.get("username").is_none() && config.get("account").is_none(),
+        "{config}"
+    );
+}
+
+/// A file that has profiles is never touched by the copy, even one that differs.
+#[test]
+fn a_file_with_profiles_is_never_replaced_by_the_copy() {
+    let home = Home::upgraded();
+    let mut stale = home.copy_json();
+    stale["profiles"]["other"] = json!({});
+    std::fs::write(home.copy(), stale.to_string()).unwrap();
+    let live = home.config();
+    home.ok(&["auth", "status", "--profile", "home"]);
+    assert_eq!(home.config(), live);
 }
 
 /// `auth logout` runs on a config it cannot parse: it finds the profile in the

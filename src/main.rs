@@ -348,22 +348,71 @@ fn main() {
 
 fn run(cli: &Cli) -> Result<(), CliError> {
     let config = ConfigStore::new(BIN).with_override(cli.config.clone());
+    if reads_config(&cli.command) {
+        put_profiles_back(&config, cli.common.quiet);
+    }
+    let result = dispatch(cli, &config);
+    if writes_config(&cli.command) {
+        if let Err(e) = config::keep_profiles_copy(&config) {
+            if !cli.common.quiet {
+                eprintln!(
+                    "warning: the copy a release before profiles leaves alone was not kept: {e}"
+                );
+            }
+        }
+    }
+    result
+}
+
+/// A release before profiles wrote the config since this one did: put the profiles
+/// back, keeping what it wrote. A failure here stops nothing; the command says what the
+/// file does.
+fn put_profiles_back(config: &ConfigStore, quiet: bool) {
+    match config::restore_profiles(config) {
+        Ok(true) if !quiet => eprintln!(
+            "note: a release before 0.8.0 rewrote or removed the config; its profiles are back \
+             from config.json.profiles, with the settings that release left"
+        ),
+        Err(e) if !quiet => eprintln!("warning: the profiles were not put back: {e}"),
+        _ => {}
+    }
+}
+
+/// Whether a command reads the config, and so wants its profiles back first.
+fn reads_config(command: &Command) -> bool {
+    !matches!(
+        command,
+        Command::Completions { .. } | Command::Info | Command::SelfUpdate(_)
+    )
+}
+
+/// Whether a command can write the config: the profiles, a setting, a sign-in's
+/// username, a logout's `--forget`.
+fn writes_config(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Profiles(_)
+            | Command::Config(ConfigCmd::Set { .. } | ConfigCmd::Unset { .. })
+            | Command::Auth(AuthCmd::Login(_) | AuthCmd::Logout(_) | AuthCmd::Reset(_))
+    )
+}
+
+fn dispatch(cli: &Cli, config: &ConfigStore) -> Result<(), CliError> {
     let common = &cli.common;
-    let read = |command: &dyn Fn(&commands::Ctx) -> Result<(), CliError>| {
-        as_profile(cli, &config, command)
-    };
+    let read =
+        |command: &dyn Fn(&commands::Ctx) -> Result<(), CliError>| as_profile(cli, config, command);
     match &cli.command {
         Command::Profiles(cmd) => pk_cli_config::profile::command::run(
             cmd,
             &profiles::Host {
-                config: &config,
+                config,
                 store: &Store::open()?,
             },
             common,
         ),
-        Command::Config(cmd) => config_cmd(cli, cmd, &config),
-        Command::Auth(AuthCmd::Reset(args)) => reset(common, args, &config),
-        Command::Auth(AuthCmd::Logout(args)) => logout(cli, &config, args),
+        Command::Config(cmd) => config_cmd(cli, cmd, config),
+        Command::Auth(AuthCmd::Reset(args)) => reset(common, args, config),
+        Command::Auth(AuthCmd::Logout(args)) => logout(cli, config, args),
         Command::Auth(cmd) => read(&|ctx| auth_cmd(ctx, cmd)),
         Command::Accounts(AccountsCmd::List(range)) => {
             read(&|ctx| commands::accounts::list(ctx, range))
@@ -397,7 +446,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Trading => read(&commands::trading::show),
         Command::Status => commands::status::show(common, &config.load()?),
         Command::Api(ApiCmd::Query(args)) => read(&|ctx| commands::api::query(ctx, args)),
-        Command::Mcp(args) => serve(cli, args, config),
+        Command::Mcp(args) => serve(
+            cli,
+            args,
+            ConfigStore::new(BIN).with_override(cli.config.clone()),
+        ),
         Command::SelfUpdate(args) => Updater {
             repo: REPO.into(),
             binary: BIN.into(),

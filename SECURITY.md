@@ -23,7 +23,7 @@ copy of the `--http` bearer token you give your own Cloudflare Worker:
 | `--http` bearer token | OS keychain, service `piekstra.m1f`, item `mcp-http-token`, or `M1F_MCP_TOKEN`; **a copy in your Cloudflare Worker**, as its `HOME_M1_TOKEN` secret | Only if you use `m1f mcp --http`. It admits a caller to the read-only tools on 127.0.0.1, of the profile the server was started with; it signs in to nothing at M1. One token for every profile's server: no profile's `auth logout` removes it. |
 | Refresh lock | `~/.config/m1f/token-refresh.lock` | An empty file. `m1f` processes hold it while renewing a session or storing one, so two never present one refresh token, and a session for a profile removed meanwhile is not stored. That holds once every copy sharing the keychain item is 0.5.2 or later, including a server not yet restarted and an installed Claude Desktop extension, which bundles its own binary. No secrets. |
 | Non-secret settings | `~/.config/m1f/config.json`, `0600` | The profiles, by name and storage name; each one's username (an M1 login's email) and default account id; at the top level the username and account id from before profiles, which only the adopted profile reads; `base_url` and `auto_login`. No secrets. `config.json.lock` beside it, empty, serialises writes. |
-| Copies of the config | `~/.config/m1f/config.json.before-storage-names`, `0600`, written once by the first `profiles add`, `adopt` or `rename`; `config.json.profiles` and any copy you make by the README's rollback steps | The file as it was: the username (an email) and account id from before profiles. `profiles remove` of the adopted profile deletes `config.json.before-storage-names`; the others are yours to delete. |
+| Copies of the config | `~/.config/m1f/config.json.before-storage-names`, `0600`, written once by the first `profiles add`, `adopt` or `rename`; `~/.config/m1f/config.json.profiles`, `0600`, kept current by every command that can change the config while it has profiles (a temporary file renamed over it), and deleted with the last profile | No secrets: the profiles and each one's username (an email) and account id, as `config.json` has them. `profiles remove` of the adopted profile deletes `config.json.before-storage-names`. A release before 0.8.0 drops `profiles` when it writes `config.json`; 0.8.0 puts them back from `config.json.profiles`, keeping what that release wrote. |
 
 On Windows, whose Credential Manager holds 2,560 bytes per credential, a longer value is stored across several credentials with the suffix `.pk-split-` and read back whole. After a downgrade, run `m1f auth logout --forget` again from a current build: an older build's logout leaves the parts.
 
@@ -45,8 +45,13 @@ These are enforced by code and tests, not just convention:
   account-number-shaped digit runs and id-blob-shaped tokens in the message,
   because on this reverse-engineered API an error can echo request context.
   Enforced by `client::redact_errors_drops_unknown_fields_and_scrubs_the_message`.
-- **`m1f` never writes a secret to a file.** The keychain is its only
-  persistence. The one exception is Chrome's own: the profile a `--browser`
+- **`m1f` never writes a secret in plaintext.** A session is in the OS keychain
+  (service `piekstra.m1f`: the items `tokens` and `pending-challenge` of the profile
+  adopted from 0.7.0), or encrypted in the vault, `~/.config/m1f/vault/`: one file per
+  entry, XChaCha20-Poly1305 under a 256-bit key that is itself a keychain item
+  (`vault-key`). The vault directory is `0700` and each file in it `0600`; the config
+  directory's files (`config.json`, its copies, the locks) are `0600` and hold no
+  secret. The one exception is Chrome's own: the profile a `--browser`
   sign-in keeps (below) holds what Chrome keeps for the pages opened in it, until
   `auth logout` removes it. `--fresh-profile` avoids it.
 - **No raw captures are committed.** Fixtures under `tests/fixtures/` are

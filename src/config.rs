@@ -5,9 +5,14 @@
 //! the OS keychain (`crate::store`); this file holds the profiles, each login's
 //! identity and default account, and a couple of knobs every profile shares.
 
+use std::path::{Path, PathBuf};
+
 use pk_cli_config::profile::{Profiles, StoredProfile};
+use pk_cli_config::ConfigStore;
+use pk_cli_core::private_file::{self, Replace};
 use pk_cli_core::CliError;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// M1's web/mobile GraphQL backend. This is the endpoint the first-party web
 /// app talks to; there is no official public API (see `docs/api.md`). It is a
@@ -96,6 +101,94 @@ impl Config {
 
     /// The keys each profile has its own of; the others every profile shares.
     pub const PROFILE_KEYS: &'static [&'static str] = &["username", "account"];
+}
+
+/// `config.json.profiles`: the config as 0.8.0 last wrote it, while it has profiles.
+///
+/// m1f 0.7.0 reads `config.json` as it is, ignoring `profiles`, but drops that section
+/// the first time it writes the file, and its `auth logout --forget` deletes the file.
+/// So every command that can change the config keeps this copy current
+/// ([`keep_profiles_copy`]), and the first command of 0.8.0 after 0.7.0 ran puts the
+/// profiles back ([`restore_profiles`]). Going back and forth takes no step by hand.
+pub fn profiles_copy(config: &Path) -> PathBuf {
+    let mut name = config.file_name().unwrap_or_default().to_os_string();
+    name.push(".profiles");
+    config.with_file_name(name)
+}
+
+/// Whether a config file's text has a `profiles` section with a profile in it.
+fn has_profiles(raw: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(raw)
+        .ok()
+        .and_then(|v| {
+            v.get("profiles")
+                .and_then(Value::as_object)
+                .map(|p| !p.is_empty())
+        })
+        .unwrap_or(false)
+}
+
+fn io_failed(what: &str, path: &Path, e: std::io::Error) -> CliError {
+    CliError::Other(format!("{what} {}: {e}", path.display()))
+}
+
+/// After a command that can write the config: under the config's lock, copy the file
+/// to [`profiles_copy`] when it has profiles (a temporary file beside it, renamed over
+/// it, `0600`), and delete the copy when it has none, so a removed profile never comes
+/// back.
+pub fn keep_profiles_copy(store: &ConfigStore) -> Result<(), CliError> {
+    let path = store.path()?;
+    let copy = profiles_copy(&path);
+    store.update(|_: &mut Config| {
+        let raw = match std::fs::read(&path) {
+            Ok(raw) => Some(raw),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(io_failed("reading", &path, e)),
+        };
+        match raw.filter(|raw| has_profiles(raw)) {
+            Some(raw) => private_file::write(&copy, &raw, Replace::Always)
+                .map_err(|e| io_failed("writing", &copy, e)),
+            None => match std::fs::remove_file(&copy) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    Err(io_failed("removing", &copy, e))
+                }
+                _ => Ok(()),
+            },
+        }
+    })
+}
+
+/// Before a command: when `config.json` has no profiles and [`profiles_copy`] has, a
+/// release before profiles wrote or deleted the file since. Put the copy's `profiles`
+/// back into the file as it is now, under its lock, and keep every other setting the
+/// file has: the copy is never put in place of a newer file. Whether it did.
+pub fn restore_profiles(store: &ConfigStore) -> Result<bool, CliError> {
+    let path = store.path()?;
+    let copy = profiles_copy(&path);
+    if !copy.exists() {
+        return Ok(false);
+    }
+    store.update(|cfg: &mut Config| {
+        // Looked at again under the lock: another command may have restored it.
+        if !cfg.profiles.is_empty() {
+            return Ok(false);
+        }
+        let raw = match std::fs::read(&copy) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(io_failed("reading", &copy, e)),
+        };
+        let saved: Value = serde_json::from_slice(&raw)
+            .map_err(|e| CliError::Other(format!("parsing {}: {e}", copy.display())))?;
+        let profiles: Profiles =
+            serde_json::from_value(saved.get("profiles").cloned().unwrap_or(Value::Null))
+                .map_err(|e| CliError::Other(format!("parsing {}: {e}", copy.display())))?;
+        if profiles.is_empty() {
+            return Ok(false);
+        }
+        cfg.profiles = profiles;
+        Ok(true)
+    })
 }
 
 fn adopted(profile: &StoredProfile) -> bool {

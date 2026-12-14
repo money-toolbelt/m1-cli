@@ -166,6 +166,13 @@ profile picked. `main::as_profile` calls `require` before anything else and buil
   compares the access token's `sub` with the one the run started with
   (`TokenBundle::account`), so a session another login stored meanwhile is refused
   (`account_mismatch`). Config writes go through `ConfigStore::update`.
+- **Going back to 0.7.0 and forth** (`config::keep_profiles_copy`,
+  `config::restore_profiles`). 0.7.0 reads the file as it is but drops `profiles`
+  when it writes. After every command that can write the config, `main::run` copies
+  it to `config.json.profiles` under the config lock (atomic, `0600`), or deletes the
+  copy when no profile is left. Before every command, a file without profiles and a
+  copy with them means 0.7.0 wrote since: the copy's `profiles` go back into the file
+  as it is, under the lock. The copy never replaces the file.
 - **Removal** (`src/profiles.rs`) is `remove_with_browser`: reachable, browser
   profile, the entries by name under the lock, then the config entry; for the
   adopted profile also the top-level `username` and `account`.

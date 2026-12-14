@@ -216,20 +216,18 @@ finds them. Before you adopt, an account command says to (`m1f profiles adopt
 <NAME>`); nothing reads what was kept before profiles without `--profile` naming
 the profile that adopted it.
 
-**Rolling back to 0.7.0.** Install 0.7.0. It reads `config.json` as it is: it
-ignores the `profiles` section, and the top-level `username` and `account` are the
-adopted profile's, which 0.8.0 keeps current there. It reads that profile's session
-and browser profile where they are, and renews the session in place. A profile added
-on 0.8.0 is not there for it, and that profile's session stays in the vault, unread.
-0.7.0 drops `profiles` the first time it writes the config (`config set`, a password
-login), and `auth logout --forget` on 0.7.0 deletes the file. So first save the file
-0.8.0 wrote. The block saves only a file with a `profiles` section, never over an
-earlier save, and does nothing when there is no file, so it is safe to run twice:
+**Rolling back to 0.7.0.** Install 0.7.0; there is nothing else to do. It reads
+`config.json` as it is: it ignores the `profiles` section, and the top-level
+`username` and `account` are the adopted profile's, which 0.8.0 keeps current there.
+It reads that profile's session and browser profile where they are, and renews the
+session in place. A profile added on 0.8.0 is not there for it, and that profile's
+session stays in the vault, unread.
 
-<!-- rollback -->
-```sh
-f=~/.config/m1f/config.json; if [ -e "$f" ] && grep -Eq '"profiles"[[:space:]]*:' "$f" && [ ! -e "$f.profiles" ]; then cp "$f" "$f.profiles"; fi
-```
+0.7.0 drops `profiles` the first time it writes the config (`config set`, a password
+login), and its `auth logout --forget` deletes the file. So every 0.8.0 command that
+can change the config keeps a copy of it while it has profiles,
+`~/.config/m1f/config.json.profiles` (`0600`, written to a temporary file beside it
+and renamed over it), and deletes the copy when the last profile is removed.
 
 A remote MCP server's launchd agent that passes `--profile` has to lose that
 argument for 0.7.0: edit its plist, then `launchctl bootout` and `bootstrap` it, and
@@ -240,24 +238,20 @@ can name an account that login does not have. 0.7.0 has no check that compares t
 run `m1f accounts list` first, and sign in again (`m1f auth login --browser
 --overwrite`) whenever the login changed.
 
-**Way back to 0.8.0.** Install 0.8.0, then put the saved file back, whether 0.7.0
-rewrote `config.json`, deleted it or left it. With no saved file there were no
-profiles to save, and the block does nothing:
-
-<!-- way-back -->
-```sh
-f=~/.config/m1f/config.json; if [ -e "$f.profiles" ]; then mv "$f.profiles" "$f"; fi
-```
-
-What 0.7.0 changed in the config (`config set`, a password login's `username`) is
-not in the restored file. The adopted profile reads the same keychain items, so a
-session 0.7.0 renewed or stored is the one it uses, and one 0.7.0's `auth logout`
-deleted is gone: run `m1f auth status --profile home` and `m1f accounts list --profile
-home` first, and sign in again if it is not the login you expect.
+**Way back to 0.8.0.** Install 0.8.0; there is nothing else to do. When its first
+command finds `config.json` without profiles and the copy with them, it puts the
+copy's `profiles` section back into `config.json` as 0.7.0 left it, and says so. It
+never puts the copy in place of the file: what 0.7.0 wrote (`config set`, a password
+login's `username`) stays, and with no file it makes one with the profiles alone. The
+adopted profile reads the same keychain items, so a session 0.7.0 renewed or stored
+is the one it uses, and one 0.7.0's `auth logout` deleted is gone: run `m1f auth
+status --profile home` and `m1f accounts list --profile home` first, and sign in
+again if it is not the login you expect.
 
 **Leaving 0.8.0 for good.** `m1f profiles remove <NAME>` each profile added on 0.8.0
 (not the adopted one, whose session 0.7.0 uses), then install 0.7.0 and delete
-`~/.config/m1f/config.json.profiles` and `config.json.before-storage-names`.
+`~/.config/m1f/config.json.profiles` and `config.json.before-storage-names`, so a later
+0.8.0 does not put the profiles back.
 
 ## Commands
 
