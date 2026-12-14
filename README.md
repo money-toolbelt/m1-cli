@@ -224,10 +224,11 @@ session in place. A profile added on 0.8.0 is not there for it, and that profile
 session stays in the vault, unread.
 
 0.7.0 drops `profiles` the first time it writes the config (`config set`, a password
-login), and its `auth logout --forget` deletes the file. So every 0.8.0 command that
-can change the config keeps a copy of it while it has profiles,
-`~/.config/m1f/config.json.profiles` (`0600`, written to a temporary file beside it
-and renamed over it), and deletes the copy when the last profile is removed.
+login), and its `auth logout --forget` deletes the file. So every 0.8.0 write that
+can change the profiles first writes their copy, `~/.config/m1f/config.json.profiles`
+(`0600`, a temporary file renamed over it), in the same locked step as the config,
+and deletes it with the last profile. A copy that cannot be written stops the change
+with exit 5, and the config is not changed.
 
 A remote MCP server's launchd agent that passes `--profile` has to lose that
 argument for 0.7.0: edit its plist, then `launchctl bootout` and `bootstrap` it, and

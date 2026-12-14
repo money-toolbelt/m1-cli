@@ -428,7 +428,7 @@ impl Home {
 fn the_copy_for_the_way_back_follows_every_change() {
     use std::os::unix::fs::PermissionsExt;
     let home = Home::upgraded();
-    assert_eq!(home.copy_json(), home.config());
+    assert_eq!(home.copy_json()["profiles"], listed(&home.config()));
     let mode = std::fs::metadata(home.copy()).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
     let read: ConfigV07 = serde_json::from_value(home.config()).unwrap();
@@ -441,7 +441,11 @@ fn the_copy_for_the_way_back_follows_every_change() {
         &["profiles", "remove", "job", "--force"],
     ] {
         home.ok(change);
-        assert_eq!(home.copy_json(), home.config(), "after {change:?}");
+        assert_eq!(
+            home.copy_json()["profiles"],
+            listed(&home.config()),
+            "after {change:?}"
+        );
     }
     // A read writes nothing and leaves the copy as it is.
     let before = std::fs::read(home.copy()).unwrap();
@@ -469,7 +473,7 @@ fn the_way_back_keeps_what_the_release_before_wrote() {
     let config = home.config();
     assert_eq!(config["account"], "acct-07", "0.7.0's account stays");
     assert_eq!(config["auto_login"], false, "0.7.0's setting stays");
-    assert_eq!(config["profiles"], saved["profiles"]);
+    assert_eq!(listed(&config), saved["profiles"]);
     assert!(home.signed_in("home"), "the adopted session reads again");
     // Again: nothing changes.
     let once = home.config();
@@ -601,4 +605,78 @@ fn auth_reset_takes_the_items_from_before_profiles_after_asking() {
             .len(),
         2
     );
+}
+
+/// The profiles of a config file, without the key that tells older releases the file
+/// is newer: the copy keeps the profiles alone.
+fn listed(config: &Value) -> Value {
+    let mut profiles = config["profiles"].clone();
+    if let Some(map) = profiles.as_object_mut() {
+        map.remove(pk_cli_config::profile::NEWER_KEY);
+    }
+    profiles
+}
+
+/// A run stopped after writing the copy and before the config, on the first change:
+/// the copy is ahead, and the next run puts its profiles into the config.
+#[test]
+fn a_run_stopped_after_the_copy_on_the_first_change_is_finished_by_the_next() {
+    let home = Home::upgraded();
+    let ahead = home.copy_json();
+    home.write_config(json!({"username": "owner@example.invalid", "account": "acct-new"}));
+    assert_eq!(home.profile_count(), 2);
+    assert_eq!(listed(&home.config()), ahead["profiles"]);
+}
+
+/// A run stopped after writing the copy and before the config, with profiles already
+/// there: the config stands, a read changes nothing, and the next change brings the
+/// copy back in line.
+#[test]
+fn a_run_stopped_after_the_copy_leaves_the_config_standing() {
+    let home = Home::upgraded();
+    let mut ahead = home.copy_json();
+    ahead["profiles"]["extra"] = json!({});
+    std::fs::write(home.copy(), ahead.to_string()).unwrap();
+    let live = std::fs::read(home.dir().join("config.json")).unwrap();
+    home.ok(&["profiles", "list"]);
+    home.ok(&["auth", "status", "--profile", "home"]);
+    assert_eq!(std::fs::read(home.dir().join("config.json")).unwrap(), live);
+    assert_eq!(home.profile_count(), 2);
+    home.ok(&["profiles", "add", "third"]);
+    assert_eq!(home.copy_json()["profiles"], listed(&home.config()));
+}
+
+/// The copy is written before the config, in the same locked step: one that cannot be
+/// written fails the change with exit 5, and the config is not changed.
+#[test]
+fn a_copy_that_cannot_be_written_stops_the_change() {
+    let home = Home::upgraded();
+    std::fs::remove_file(home.copy()).unwrap();
+    std::fs::create_dir_all(home.copy().join("in-the-way")).unwrap();
+    let live = std::fs::read(home.dir().join("config.json")).unwrap();
+    for change in [
+        &["profiles", "add", "third"][..],
+        &["config", "set", "account", "acct-x", "--profile", "work"],
+    ] {
+        let (code, e) = home.fails(change);
+        assert_eq!(code, 5, "{change:?}: {e}");
+        assert_eq!(std::fs::read(home.dir().join("config.json")).unwrap(), live);
+    }
+}
+
+/// With the config's lock held by another process, a change waits, then fails with
+/// exit 5, and writes neither the copy nor the config.
+#[test]
+fn a_held_lock_writes_nothing() {
+    let home = Home::upgraded();
+    let lock = std::fs::File::create(home.dir().join("config.json.lock")).unwrap();
+    lock.lock().unwrap();
+    let live = std::fs::read(home.dir().join("config.json")).unwrap();
+    let copy = std::fs::read(home.copy()).unwrap();
+    let (code, e) = home.fails(&["profiles", "add", "third"]);
+    assert_eq!(code, 5, "{e}");
+    assert_eq!(std::fs::read(home.dir().join("config.json")).unwrap(), live);
+    assert_eq!(std::fs::read(home.copy()).unwrap(), copy);
+    lock.unlock().unwrap();
+    home.ok(&["profiles", "add", "third"]);
 }

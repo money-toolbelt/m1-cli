@@ -41,8 +41,19 @@ impl ProfileHost for Host<'_> {
         })
     }
 
+    /// cli-common's locked update, with the copy kept for m1f 0.7.0's way back written
+    /// in the same step, after the change and before the config
+    /// (`config::write_copy`): a failed copy fails the command with nothing written.
     fn update(&self, change: Change<'_>) -> Result<(), CliError> {
-        update_in(self.config, |cfg: &mut Config| &mut cfg.profiles, change)
+        let path = self.config.path()?;
+        update_in(
+            self.config,
+            |cfg: &mut Config| &mut cfg.profiles,
+            &mut |profiles| {
+                change(profiles)?;
+                crate::config::write_copy(&path, profiles)
+            },
+        )
     }
 
     /// By name, so it needs no vault key: a lost one must not keep a profile from

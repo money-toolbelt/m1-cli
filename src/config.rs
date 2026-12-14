@@ -1,9 +1,15 @@
-//! Non-secret settings for `m1f`, persisted to
-//! `~/.config/m1f/config.json` via `pk_cli_config::ConfigStore`.
+//! Non-secret settings for `m1f`: `~/.config/m1f/config.json`, read and written
+//! through `pk_cli_config::ConfigStore`, every write under the config's lock.
 //!
-//! Nothing here is a secret. Tokens and the pending-MFA session live only in
-//! the OS keychain (`crate::store`); this file holds the profiles, each login's
-//! identity and default account, and a couple of knobs every profile shares.
+//! It holds the profiles (their names, storage names, and each one's username and
+//! default account), the username and account from before profiles, which only the
+//! profile that adopted that sign-in reads, and `base_url` and `auto_login`, which
+//! every profile shares. No secret is here: sessions are in the keychain or the vault
+//! (`crate::store`).
+//!
+//! Beside it, `config.json.profiles` holds the `profiles` section as this version
+//! last wrote it, for the way back from m1f 0.7.0, which drops that section when it
+//! writes the file ([`update_with_copy`], [`restore_profiles`]).
 
 use std::path::{Path, PathBuf};
 
@@ -103,13 +109,13 @@ impl Config {
     pub const PROFILE_KEYS: &'static [&'static str] = &["username", "account"];
 }
 
-/// `config.json.profiles`: the config as 0.8.0 last wrote it, while it has profiles.
+/// `config.json.profiles`: the `profiles` section as 0.8.0 last wrote it.
 ///
 /// m1f 0.7.0 reads `config.json` as it is, ignoring `profiles`, but drops that section
 /// the first time it writes the file, and its `auth logout --forget` deletes the file.
-/// So every command that can change the config keeps this copy current
-/// ([`keep_profiles_copy`]), and the first command of 0.8.0 after 0.7.0 ran puts the
-/// profiles back ([`restore_profiles`]). Going back and forth takes no step by hand.
+/// So every write that changes the profiles writes this copy first, in the same locked
+/// step ([`update_with_copy`], and `profiles::Host::update`), and the first command of
+/// 0.8.0 after 0.7.0 wrote puts the profiles back ([`restore_profiles`]).
 pub fn profiles_copy(config: &Path) -> PathBuf {
     let mut name = config.file_name().unwrap_or_default().to_os_string();
     name.push(".profiles");
@@ -128,55 +134,76 @@ fn has_profiles(raw: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-fn io_failed(what: &str, path: &Path, e: std::io::Error) -> CliError {
-    CliError::Other(format!("{what} {}: {e}", path.display()))
+/// Write `profiles` to the copy beside `config` (a temporary file renamed over it,
+/// `0600`), or delete the copy when there is no profile, so a removed one never comes
+/// back. Called with the config's lock held, before the config itself is written: a
+/// run that stops between the two leaves the copy ahead, which the next run reads as
+/// the change it was ([`restore_profiles`]) or overwrites with the next one. A failure
+/// is exit 5 with nothing written: the config is not changed without its copy.
+pub fn write_copy(config: &Path, profiles: &Profiles) -> Result<(), CliError> {
+    let copy = profiles_copy(config);
+    let failed = |what: &str, e: std::io::Error| {
+        CliError::Upstream(format!(
+            "{what} {}, the copy of the profiles kept for m1f 0.7.0's way back: {e}; the \
+             config was not changed",
+            copy.display()
+        ))
+    };
+    if profiles.is_empty() {
+        return match std::fs::remove_file(&copy) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(failed("removing", e)),
+            _ => Ok(()),
+        };
+    }
+    let body = serde_json::to_vec_pretty(&serde_json::json!({ "profiles": profiles }))
+        .map_err(|e| CliError::Other(format!("encoding the profiles: {e}")))?;
+    if let Some(dir) = copy.parent().filter(|d| !d.as_os_str().is_empty()) {
+        private_file::create_dir_all(dir).map_err(|e| failed("creating the directory of", e))?;
+    }
+    private_file::write(&copy, &body, Replace::Always).map_err(|e| failed("writing", e))
 }
 
-/// After a command that can write the config: under the config's lock, copy the file
-/// to [`profiles_copy`] when it has profiles (a temporary file beside it, renamed over
-/// it, `0600`), and delete the copy when it has none, so a removed profile never comes
-/// back.
-pub fn keep_profiles_copy(store: &ConfigStore) -> Result<(), CliError> {
+/// [`ConfigStore::update`] for a change that can touch the profiles: `change`, then the
+/// copy of the profiles as `change` left them, then the config, in one locked step.
+pub fn update_with_copy<R>(
+    store: &ConfigStore,
+    change: impl FnOnce(&mut Config) -> Result<R, CliError>,
+) -> Result<R, CliError> {
     let path = store.path()?;
-    let copy = profiles_copy(&path);
-    store.update(|_: &mut Config| {
-        let raw = match std::fs::read(&path) {
-            Ok(raw) => Some(raw),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(io_failed("reading", &path, e)),
-        };
-        match raw.filter(|raw| has_profiles(raw)) {
-            Some(raw) => private_file::write(&copy, &raw, Replace::Always)
-                .map_err(|e| io_failed("writing", &copy, e)),
-            None => match std::fs::remove_file(&copy) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    Err(io_failed("removing", &copy, e))
-                }
-                _ => Ok(()),
-            },
-        }
+    store.update(|cfg: &mut Config| {
+        let result = change(cfg)?;
+        write_copy(&path, &cfg.profiles)?;
+        Ok(result)
     })
 }
 
-/// Before a command: when `config.json` has no profiles and [`profiles_copy`] has, a
-/// release before profiles wrote or deleted the file since. Put the copy's `profiles`
-/// back into the file as it is now, under its lock, and keep every other setting the
-/// file has: the copy is never put in place of a newer file. Whether it did.
+/// Before a command: when `config.json` has no profiles and the copy has, a release
+/// before profiles wrote or deleted the file since, or a run stopped after writing the
+/// copy and before the config. Put the copy's `profiles` back into the file as it is
+/// now, under its lock, and keep every other setting the file has: the copy is never
+/// put in place of the file. Whether it did.
+///
+/// It writes only when it restores. A file that has profiles, or no copy, is not
+/// locked or written: both are looked at first without the lock, then again under it.
 pub fn restore_profiles(store: &ConfigStore) -> Result<bool, CliError> {
     let path = store.path()?;
     let copy = profiles_copy(&path);
     if !copy.exists() {
         return Ok(false);
     }
+    if std::fs::read(&path).is_ok_and(|raw| has_profiles(&raw)) {
+        return Ok(false);
+    }
     store.update(|cfg: &mut Config| {
-        // Looked at again under the lock: another command may have restored it.
         if !cfg.profiles.is_empty() {
             return Ok(false);
         }
         let raw = match std::fs::read(&copy) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(io_failed("reading", &copy, e)),
+            Err(e) => {
+                return Err(CliError::Other(format!("reading {}: {e}", copy.display())));
+            }
         };
         let saved: Value = serde_json::from_slice(&raw)
             .map_err(|e| CliError::Other(format!("parsing {}: {e}", copy.display())))?;

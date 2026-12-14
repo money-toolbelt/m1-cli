@@ -351,17 +351,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
     if reads_config(&cli.command) {
         put_profiles_back(&config, cli.common.quiet);
     }
-    let result = dispatch(cli, &config);
-    if writes_config(&cli.command) {
-        if let Err(e) = config::keep_profiles_copy(&config) {
-            if !cli.common.quiet {
-                eprintln!(
-                    "warning: the copy a release before profiles leaves alone was not kept: {e}"
-                );
-            }
-        }
-    }
-    result
+    dispatch(cli, &config)
 }
 
 /// A release before profiles wrote the config since this one did: put the profiles
@@ -383,17 +373,6 @@ fn reads_config(command: &Command) -> bool {
     !matches!(
         command,
         Command::Completions { .. } | Command::Info | Command::SelfUpdate(_)
-    )
-}
-
-/// Whether a command can write the config: the profiles, a setting, a sign-in's
-/// username, a logout's `--forget`.
-fn writes_config(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::Profiles(_)
-            | Command::Config(ConfigCmd::Set { .. } | ConfigCmd::Unset { .. })
-            | Command::Auth(AuthCmd::Login(_) | AuthCmd::Logout(_) | AuthCmd::Reset(_))
     )
 }
 
@@ -785,7 +764,7 @@ fn change(
         "auto_login" => value.map(|v| parse_bool(v)).transpose()?,
         _ => None,
     };
-    store.update(|cfg: &mut Config| {
+    config::update_with_copy(store, |cfg: &mut Config| {
         match key {
             "base_url" => cfg.base_url = text(),
             "auto_login" => cfg.auto_login = flag,

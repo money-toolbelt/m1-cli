@@ -70,9 +70,10 @@ session in place. It does not see profiles added on 0.8.0. A launchd agent that 
 **Way back**
 
 Install 0.8.0; nothing else. 0.7.0 drops `profiles` when it writes the config and
-deletes the file on `auth logout --forget`, so every 0.8.0 command that can change the
-config keeps a copy while it has profiles, `config.json.profiles` (`0600`, written
-atomically), and deletes it with the last profile. When 0.8.0 then finds `config.json`
+deletes the file on `auth logout --forget`, so every 0.8.0 write that can change the
+profiles first writes their copy, `config.json.profiles` (`0600`, written atomically),
+in the same locked step as the config, and deletes it with the last profile. A copy
+that cannot be written stops the change with exit 5 and the config unchanged. When 0.8.0 then finds `config.json`
 without profiles and the copy with them, it puts the copy's `profiles` back into the
 file as 0.7.0 left it, keeping every setting 0.7.0 wrote; it never puts the copy in
 place of the file. Run `m1f auth status --profile <NAME>` first. To leave 0.8.0 for

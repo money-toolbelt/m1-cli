@@ -415,7 +415,7 @@ pub fn set_identity(
     change: impl Fn(&mut Settings, Option<&mut Config>),
 ) -> Result<(), CliError> {
     let adopted = adopted(&ctx.profile);
-    ctx.config.update(|cfg: &mut Config| {
+    crate::config::update_with_copy(ctx.config, |cfg: &mut Config| {
         let name = cfg.profiles.holder(&ctx.profile)?;
         let mut settings: Settings = cfg.profiles.settings(&name)?;
         let mut top = cfg.clone();
