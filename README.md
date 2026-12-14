@@ -497,4 +497,6 @@ name. See
 
 ## License
 
-MIT
+Licensed under the GNU Affero General Public License, version 3 only
+(AGPL-3.0-only); see [LICENSE](LICENSE). Releases up to and including v0.8.0
+were published under MIT.
