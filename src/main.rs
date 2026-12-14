@@ -147,7 +147,13 @@ enum Command {
 
 #[derive(Subcommand, Debug)]
 enum AuthCmd {
-    /// Log in and store the session in the OS keychain.
+    /// Log in and store the session: in the keychain for a profile adopted from
+    /// 0.7, in the vault for others.
+    ///
+    /// The session of the profile that adopted the sign-in from before profiles
+    /// (`m1f profiles adopt`) stays in the keychain items it was in (`tokens`,
+    /// service `piekstra.m1f`); any other profile's goes in the vault
+    /// (`~/.config/m1f/vault`), encrypted under one keychain item, `vault-key`.
     ///
     /// Since 2026-10-27 M1's Cloudflare front answers the password login with
     /// an HTTP 403 page; M1's own web app signs in through Auth0 instead. So
@@ -206,6 +212,11 @@ enum AuthCmd {
     /// verification challenge, finish with `m1f auth login --code <CODE> --profile <NAME>`.
     Login(commands::auth::LoginCmdArgs),
     /// Report credential/session state (auth-status/v1).
+    ///
+    /// Reads the session where it is kept: in the keychain for a profile adopted
+    /// from 0.7 (items `tokens` and `pending-challenge`, service `piekstra.m1f`), in
+    /// the vault for others (`~/.config/m1f/vault`, under the keychain item
+    /// `vault-key`). It makes no request to M1.
     Status,
     /// Clear the profile's session and remove its kept browser profile.
     ///
@@ -440,6 +451,7 @@ fn as_profile(
     config: &ConfigStore,
     command: &dyn Fn(&commands::Ctx) -> Result<(), CliError>,
 ) -> Result<(), CliError> {
+    refuse_account_variable(std::env::var_os(ACCOUNT_VAR))?;
     let cfg: Config = config.load()?;
     let name = cli.profile.require(&cfg.profiles, BIN)?;
     let profile = cfg.profiles.stored(&name)?;
@@ -487,6 +499,7 @@ fn reset(common: &CommonArgs, args: &ResetArgs, config: &ConfigStore) -> Result<
 /// through a rename and refused once removed (`Pinned`). Without one the tools are
 /// still listed, and every call says to name one.
 fn serve(cli: &Cli, args: &pk_cli_mcp::McpArgs, config: ConfigStore) -> Result<(), CliError> {
+    refuse_account_variable(std::env::var_os(ACCOUNT_VAR))?;
     let pinned = Pinned::at_start(cli.profile.profile.as_deref(), || {
         Ok(config.load::<Config>()?.profiles)
     });
@@ -494,6 +507,27 @@ fn serve(cli: &Cli, args: &pk_cli_mcp::McpArgs, config: ConfigStore) -> Result<(
         args,
         mcp::M1Tools::new(mcp::LiveSource::new(&cli.common, config, pinned)),
     )
+}
+
+/// The variable that picked the account before 0.8.0.
+const ACCOUNT_VAR: &str = "M1F_ACCOUNT";
+
+/// `M1F_ACCOUNT` chose the account before 0.8.0, and chooses nothing now: a command
+/// that ran with it set would read every account where its caller meant one. So an
+/// account command refuses to run while it is set, even empty (exit 2), naming what
+/// replaces it.
+fn refuse_account_variable(value: Option<std::ffi::OsString>) -> Result<(), CliError> {
+    if value.is_none() {
+        return Ok(());
+    }
+    Err(CliError::Usage(format!(
+        "{ACCOUNT_VAR} is set, and m1f no longer reads it: pass the account with \
+         -a/--account <ID>, or keep a default with `m1f config set account <ID> --profile \
+         <NAME>`, and unset {ACCOUNT_VAR}"
+    ))
+    .with_remedy(format!(
+        "unset {ACCOUNT_VAR}, then pass -a/--account <ID> or set the profile's account"
+    )))
 }
 
 /// `e` with the profile's name where a message has `<NAME>`: what the reads and
@@ -685,6 +719,17 @@ mod tests {
                 "{flags:?}"
             );
             assert_eq!(err.exit_code(), 2, "{flags:?}");
+        }
+    }
+
+    /// A set `M1F_ACCOUNT`, empty too, stops the command and names `-a/--account`.
+    #[test]
+    fn a_set_account_variable_is_refused() {
+        assert!(refuse_account_variable(None).is_ok());
+        for value in ["acct-1", ""] {
+            let e = refuse_account_variable(Some(value.into())).unwrap_err();
+            assert_eq!(e.exit_code(), 2);
+            assert!(e.to_string().contains("-a/--account"), "{e}");
         }
     }
 

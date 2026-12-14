@@ -167,7 +167,7 @@ What is kept for a profile:
 profile is added and never changes, so a rename moves nothing and a new profile
 never finds an earlier one's session. `-a/--account` picks the account for one
 command; else the profile's `account` setting does (`m1f config set account <ID>
---profile home`). `M1F_ACCOUNT` is not read any more.
+--profile home`). `M1F_ACCOUNT` chooses nothing: while it is set, an account command exits 2 naming `-a/--account`.
 
 ### Keychain dialogs
 
@@ -189,10 +189,13 @@ key, after asking; the adopted profile's session is not in the vault and stays.
 ### Upgrading from a release before 0.8.0
 
 ```console
-$ cp ~/.config/m1f/config.json ~/.config/m1f/config.json.0.7   # a copy, for the way back
-$ m1f profiles adopt home                                         # once: the session, username, account and browser profile you have become `home`
-$ m1f auth key --profile home                                     # at the screen: answer each dialog with Always Allow
+$ m1f profiles adopt home       # once: the session, username, account and browser profile you have become `home`
+$ m1f auth key --profile home   # at the screen: answer each dialog with Always Allow
 ```
+
+The first `profiles add`, `adopt` or `rename` keeps the config as it was, as
+`~/.config/m1f/config.json.before-storage-names` (`0600`), so there is no copy to
+make by hand.
 
 Then pass `--profile home` everywhere: scripts, launchd agents, `claude mcp add`
 (`m1f mcp --profile home`) and the Claude Desktop extension's **m1f profile**
@@ -202,47 +205,44 @@ finds them. Before you adopt, an account command says to (`m1f profiles adopt
 <NAME>`); nothing reads what was kept before profiles without `--profile` naming
 the profile that adopted it.
 
-**Rolling back to 0.7.0.** Install 0.7.0. It reads the adopted profile's session,
-browser profile, `username` and `account` where they are, and renews that session in
-place. It does not see the profiles: a profile added on 0.8.0 is not there, and its
-session stays in the vault, unread. Once `profiles add`, `adopt` or `rename` has run,
-0.7.0 refuses `config.json` (a newer program's file), and it would drop the
-`profiles` section anyway the first time it writes the config. So save the current
-file, then put back `config.json.before-storage-names`, which 0.8.0 kept as the file
-was before the first of those. The block stops before it overwrites anything, so it
-is safe to run twice:
+**Rolling back to 0.7.0.** Install 0.7.0. It reads `config.json` as it is: it
+ignores the `profiles` section, and the top-level `username` and `account` are the
+adopted profile's, which 0.8.0 keeps current there. It reads that profile's session
+and browser profile where they are, and renews the session in place. A profile added
+on 0.8.0 is not there for it, and that profile's session stays in the vault, unread.
+0.7.0 drops `profiles` the first time it writes the config (`config set`, a password
+login), and `auth logout --forget` on 0.7.0 deletes the file. So first save the file
+0.8.0 wrote. The block saves only a file with a `profiles` section, never over an
+earlier save, and does nothing when there is no file, so it is safe to run twice:
 
 <!-- rollback -->
 ```sh
-test ! -e ~/.config/m1f/config.json.profiles && cp ~/.config/m1f/config.json ~/.config/m1f/config.json.profiles && cp ~/.config/m1f/config.json.before-storage-names ~/.config/m1f/config.json
+f=~/.config/m1f/config.json; if [ -e "$f" ] && grep -Eq '"profiles"[[:space:]]*:' "$f" && [ ! -e "$f.profiles" ]; then cp "$f" "$f.profiles"; fi
 ```
 
-With no `config.json.before-storage-names`, 0.8.0 recorded no storage name, and 0.7.0
-reads `config.json` as it is; the block then saves the copy and stops. A remote MCP
-server's launchd agent that passes `--profile` has to lose that argument for 0.7.0:
-edit its plist, then `launchctl bootout` and `bootstrap` it, and put the argument
-back on the way back.
+A remote MCP server's launchd agent that passes `--profile` has to lose that
+argument for 0.7.0: edit its plist, then `launchctl bootout` and `bootstrap` it, and
+put the argument back on the way back.
 
-If you signed in to another M1 login on either version after the switch, the
-restored `account` can name an account that login does not have. 0.7.0 has no check
-that compares them: run `m1f accounts list` first, and sign in again (`m1f auth login
---browser --overwrite`) whenever the login changed.
+If you signed in to another M1 login on either version after the switch, `account`
+can name an account that login does not have. 0.7.0 has no check that compares them:
+run `m1f accounts list` first, and sign in again (`m1f auth login --browser
+--overwrite`) whenever the login changed.
 
-**Way back to 0.8.0.** Install 0.8.0, then put the saved file back. The file 0.7.0
-used becomes the copy for the next rollback, so that one restores what 0.7.0 last
-had. It runs only while a saved file exists, so twice is safe, and with none 0.7.0
-wrote nothing and `config.json` is still 0.8.0's:
+**Way back to 0.8.0.** Install 0.8.0, then put the saved file back, whether 0.7.0
+rewrote `config.json`, deleted it or left it. With no saved file there were no
+profiles to save, and the block does nothing:
 
 <!-- way-back -->
 ```sh
-test -e ~/.config/m1f/config.json.profiles && cp ~/.config/m1f/config.json ~/.config/m1f/config.json.before-storage-names && mv ~/.config/m1f/config.json.profiles ~/.config/m1f/config.json
+f=~/.config/m1f/config.json; if [ -e "$f.profiles" ]; then mv "$f.profiles" "$f"; fi
 ```
 
-What 0.7.0 changed in the config (`config set`, a password login's `username`,
-`auth logout --forget`) is not in the restored file. The adopted profile reads the
-same keychain items, so a session 0.7.0 renewed or stored is the one it uses: run
-`m1f auth status --profile home` and `m1f accounts list --profile home` first, and
-sign in again if it is not the login you expect.
+What 0.7.0 changed in the config (`config set`, a password login's `username`) is
+not in the restored file. The adopted profile reads the same keychain items, so a
+session 0.7.0 renewed or stored is the one it uses, and one 0.7.0's `auth logout`
+deleted is gone: run `m1f auth status --profile home` and `m1f accounts list --profile
+home` first, and sign in again if it is not the login you expect.
 
 **Leaving 0.8.0 for good.** `m1f profiles remove <NAME>` each profile added on 0.8.0
 (not the adopted one, whose session 0.7.0 uses), then install 0.7.0 and delete

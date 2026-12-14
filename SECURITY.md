@@ -99,7 +99,7 @@ reach Claude, which shows them in your conversation. Who holds what, and what
 a leaked token can do, is in the connector's
 [threat model](https://github.com/piekstra/cli-common/blob/main/connector/README.md#threat-model).
 
-No variable chooses an account or a login. `M1F_ACCOUNT` is not read; the tests'
+No variable chooses an account or a login. While `M1F_ACCOUNT` is set an account command exits 2 rather than ignore it; the tests'
 keychain in files (`M1F_TEST_KEYS`) and their M1 host (`M1F_TEST_PORTAL`) exist only
 in a build with the cargo feature `test-keys`, which no release has: `make smoke`
 and the release job search each shipped binary for both names and stop if either is

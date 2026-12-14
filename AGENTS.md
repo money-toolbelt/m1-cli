@@ -152,7 +152,7 @@ profile picked. `main::as_profile` calls `require` before anything else and buil
 - **Settings** (`src/config.rs`). `username` and `account` are per profile
   (`Settings`); the adopted profile reads the top-level ones from before profiles,
   and `config set` of it writes both, so the release before still reads them.
-  `base_url` and `auto_login` are every profile's. `M1F_ACCOUNT` is gone; `-a`
+  `base_url` and `auto_login` are every profile's. `M1F_ACCOUNT` set is exit 2 (`main::refuse_account_variable`); `-a`
   stays.
 - **Browser profile** (`src/browser_profiles.rs`). The adopted profile keeps the
   unnamed one from before profiles; others `Launch::profile_name(storage)`.

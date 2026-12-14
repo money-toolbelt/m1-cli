@@ -19,8 +19,10 @@
 - `m1f mcp` acts for the profile given with `--profile` at the start, followed through
   a rename; without one, `tools/list` works and every call says to name one. The Claude
   Desktop extension has a required **m1f profile** setting, passed as `--profile`.
-- `M1F_ACCOUNT` is not read: `-a/--account`, else the profile's `account`
-  (`m1f config set account <ID> --profile <NAME>`).
+- `M1F_ACCOUNT` chooses nothing any more: while it is set, every account command and
+  `mcp` exit 2 naming `-a/--account` and the profile's `account` setting (`m1f config
+  set account <ID> --profile <NAME>`), so a script that set it learns why rather than
+  reading every account.
 - `auth logout --forget` keeps the config file, which holds the profiles, and the
   `mcp --http` connector token, which every profile's server shares. It clears the
   profile's username and default account, and the vault's key once no entry is left.
@@ -53,26 +55,24 @@
 
 **Rolling back to 0.7.0**
 
-0.7.0 reads the adopted profile's session (the keychain items `tokens` and
-`pending-challenge`), its browser profile and the top-level `username` and `account`,
-where they always were, and renews that session in place. It does not see profiles
-added on 0.8.0. It refuses a config in which 0.8.0 recorded a storage name (after
-`profiles add`, `adopt` or `rename`), and drops `profiles` when it writes one. So save
-the current config, then put back `config.json.before-storage-names`, the file as it
-was before the first of those: the README's "Rolling back to 0.7.0" has the block,
-safe to run twice. Without that copy, 0.8.0 recorded no storage name and 0.7.0 reads
-the config as it is. A launchd agent that passes `--profile` loses the argument for
-0.7.0. If another M1 login signed in meanwhile, run `m1f accounts list` first and sign
-in again when the login changed.
+0.7.0 reads `config.json` as 0.8.0 leaves it: it ignores `profiles`, and the top-level
+`username` and `account` are the adopted profile's, kept current there. It reads that
+profile's session (the keychain items `tokens` and `pending-challenge`) and its browser
+profile where they always were, and renews the session in place. It does not see
+profiles added on 0.8.0. It drops `profiles` when it writes the config, and its `auth
+logout --forget` deletes the file, so save the 0.8.0 file first with the README's
+"Rolling back to 0.7.0" block, which is safe to run twice and does nothing without a
+file. A launchd agent that passes `--profile` loses the argument for 0.7.0. If another
+M1 login signed in meanwhile, run `m1f accounts list` first and sign in again when the
+login changed.
 
 **Way back**
 
 Install 0.8.0 and put the saved file back with the README's "Way back to 0.8.0" block,
-which also keeps 0.7.0's last file as the copy for a later rollback. What 0.7.0 changed
-in the config is not in the restored file; run `m1f auth status --profile <NAME>`
-first. To leave 0.8.0 for good, `m1f profiles remove` each profile added on it (not the
-adopted one), then install 0.7.0 and delete `config.json.profiles` and
-`config.json.before-storage-names`.
+whatever 0.7.0 did to `config.json`. What 0.7.0 changed in the config is not in the
+restored file; run `m1f auth status --profile <NAME>` first. To leave 0.8.0 for good,
+`m1f profiles remove` each profile added on it (not the adopted one), then install
+0.7.0 and delete `config.json.profiles` and `config.json.before-storage-names`.
 
 ## v0.7.0 — 2026-11-04
 
