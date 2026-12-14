@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Licensed under AGPL-3.0-only, from MIT. Releases up to and including v0.8.0
+  keep MIT.
+
 ## v0.8.0 — unreleased
 
 **Breaking**

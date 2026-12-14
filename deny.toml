@@ -3,8 +3,8 @@
 yanked = "deny"
 
 [licenses]
-# Permissive licenses we accept for dependencies, and AGPL-3.0-only: the
-# family's shared crates (pk-cli-*) carry it from cli-common v0.39.0 on.
+# Permissive licenses we accept for dependencies, and AGPL-3.0-only, which this
+# crate and the family's shared crates (pk-cli-*) carry.
 allow = [
     "AGPL-3.0-only",
     "MIT",
