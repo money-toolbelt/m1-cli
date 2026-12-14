@@ -102,6 +102,13 @@ pub struct TokenBundle {
 impl TokenBundle {
     /// The login that replaces this bundle when its refresh token is gone
     /// (with `--overwrite`, since this one is still stored).
+    /// The M1 login this session is for: the access token's `sub`, when it is a
+    /// readable JWT. Read, not trusted: it only tells two stored sessions apart.
+    pub fn account(&self) -> Option<String> {
+        let claims = pk_cli_auth::token::claims(&self.access_token)?;
+        claims.get("sub")?.as_str().map(str::to_string)
+    }
+
     pub fn login_hint(&self) -> &'static str {
         if self.auth0.is_some() {
             crate::auth0::RELOGIN

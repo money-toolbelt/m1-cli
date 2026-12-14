@@ -543,10 +543,22 @@ const LIST_ARGS: [(&str, &str); 3] = [
     ),
 ];
 
+/// Also takes `warnings` out of each output schema. pk-cli-mcp v0.34.0 declares it on every
+/// page, for the data-integrity notes a CLI list carries; no tool here records one
+/// (`Page::warn`), so it would only spend some 150 characters of the shared budget per list
+/// tool. A tool that starts to warn declares it again.
 fn short_list_args(mut tool: ToolDef) -> ToolDef {
     for (arg, description) in LIST_ARGS {
         if let Some(schema) = tool.input_schema["properties"].get_mut(arg) {
             schema["description"] = Value::from(description);
+        }
+    }
+    if let Some(Value::Object(out)) = tool.output_schema.as_mut() {
+        if let Some(Value::Object(props)) = out.get_mut("properties") {
+            props.remove("warnings");
+        }
+        if let Some(Value::Object(defs)) = out.get_mut("$defs") {
+            defs.remove("ListWarning");
         }
     }
     tool

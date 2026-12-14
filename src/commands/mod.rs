@@ -21,7 +21,7 @@ pub mod transfers;
 use std::cell::RefCell;
 
 use pk_cli_auth::reauth::with_reauth;
-use pk_cli_auth::refresh_lock::RefreshLock;
+use pk_cli_auth::refresh_lock::{RefreshLock, Renewing};
 use pk_cli_core::{CliError, CommonArgs, RangeArgs};
 use pk_cli_secrets::{CredentialStore, Secret};
 use serde_json::Value;
@@ -196,6 +196,7 @@ impl Ctx<'_> {
         renew_session(
             &RefreshLock::for_binary(crate::BIN)?,
             refresh_token,
+            presented.and_then(TokenBundle::account).as_deref(),
             || self.tokens(),
             |stored, refresh_token| {
                 if !self.common.quiet {
@@ -220,14 +221,19 @@ impl Ctx<'_> {
 /// costs the owner a sign-in. So the session is read again under the lock, and
 /// a stored refresh token other than the one `presented` means another process
 /// renewed while this one waited: no grant, and the retry picks up its tokens.
+/// A session stored meanwhile for another M1 login (`account`, the access token's
+/// subject) is refused with nothing sent (exit 3, `account_mismatch`).
 fn renew_session(
     lock: &RefreshLock,
     presented: &str,
+    account: Option<&str>,
     read: impl FnOnce() -> Result<Option<TokenBundle>, CliError>,
     grant: impl FnOnce(&TokenBundle, &str) -> Result<TokenBundle, CliError>,
     store: impl FnOnce(&TokenBundle) -> Result<(), CliError>,
 ) -> Result<(), CliError> {
+    let same = |stored: &TokenBundle| Ok(stored.account().as_deref() == account);
     lock.renew(
+        Renewing::For(&same),
         // Logged out while this process waited: there is nothing to renew.
         || read()?.ok_or_else(|| CliError::Auth(format!("not logged in — run `{BROWSER_LOGIN}`"))),
         |stored| stored.refresh_token.as_deref() == Some(presented),
@@ -533,6 +539,7 @@ mod tests {
                     renew_session(
                         &RefreshLock::at(path),
                         "dummy-refresh-1",
+                        None,
                         || Ok(Some(stored.lock().unwrap().clone())),
                         |_, presented| {
                             grants.lock().unwrap().push(presented.to_string());
@@ -563,6 +570,7 @@ mod tests {
         renew_session(
             &RefreshLock::at(dir.path().join("token-refresh.lock")),
             "dummy-refresh-1",
+            None,
             || Ok(Some(session("dummy-refresh-2"))),
             |_, _| panic!("another process renewed: no grant"),
             |_| panic!("nothing new to store"),
@@ -576,6 +584,7 @@ mod tests {
         let err = renew_session(
             &RefreshLock::at(dir.path().join("token-refresh.lock")),
             "dummy-refresh-1",
+            None,
             || Ok(None),
             |_, _| panic!("logged out: no grant"),
             |_| panic!("logged out: nothing to store"),
@@ -594,6 +603,7 @@ mod tests {
                 let err = renew_session(
                     &RefreshLock::at(&path).wait_at_most(Duration::from_millis(100)),
                     "dummy-refresh-1",
+                    None,
                     || panic!("no read without the lock"),
                     |_, _| panic!("no grant without the lock"),
                     |_| panic!("nothing to store"),
@@ -603,6 +613,46 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    /// Another M1 login stored for this profile while the command ran is not
+    /// renewed: the command stops (exit 3, `account_mismatch`) with no grant.
+    #[test]
+    fn a_session_of_another_login_is_not_renewed() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = |sub: &str| {
+            let mut claims = crate::auth0::tests::m1_claims(1_900_000_000);
+            claims["sub"] = json!(sub);
+            TokenBundle {
+                access_token: crate::auth0::tests::jwt(claims),
+                refresh_token: Some("dummy-refresh-1".into()),
+                ..TokenBundle::default()
+            }
+        };
+        assert_eq!(
+            of("auth0|owner1").account().as_deref(),
+            Some("auth0|owner1")
+        );
+        let err = renew_session(
+            &RefreshLock::at(dir.path().join("token-refresh.lock")),
+            "dummy-refresh-1",
+            Some("auth0|owner1"),
+            || Ok(Some(of("auth0|owner2"))),
+            |_, _| panic!("another login: no grant"),
+            |_| panic!("another login: nothing to store"),
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 3);
+        assert_eq!(err.reason(), Some(pk_cli_core::Reason::AccountMismatch));
+        renew_session(
+            &RefreshLock::at(dir.path().join("token-refresh.lock")),
+            "dummy-refresh-1",
+            Some("auth0|owner1"),
+            || Ok(Some(of("auth0|owner1"))),
+            |_, _| Ok(of("auth0|owner1")),
+            |_| Ok(()),
+        )
+        .unwrap();
     }
 
     const LEGACY: &str = "m1f auth login";
